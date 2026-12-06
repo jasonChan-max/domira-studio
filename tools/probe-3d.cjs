@@ -27,13 +27,27 @@ async function probeInBrowser(baselineURL,exportData=false,knownWidth=10){
  const {signedArea,pointInRing}=await import('/wall-contours.js'),{detectDoors}=await import('/door-detect.js');
  const {imageGrayFromImageData}=await import('/opening-location.js');
  const {geometryFromSegmentation,homeFromRecognition}=await import('/floorplan-geometry.js');
+ const {arcCropTensor}=await import('/opening-location.js');
  const sceneModule=await import('/home-scene.js'),THREE=await import('/vendor/three.module.js');
  const img=new Image();img.src='/__probe3d-input.jpg?t='+Date.now();await img.decode();const canvas=document.createElement('canvas');canvas.width=img.width;canvas.height=img.height;canvas.getContext('2d').drawImage(img,0,0);
  const t=performance.now(),seg=await onnx.segmentWalls(canvas,{modelUrl:'/models/unet-int8.onnx'}),segMs=performance.now()-t,min=Math.max(18,Math.round(Math.max(seg.width,seg.height)*.03));
  const boxes=await detectDoors(canvas,{modelUrl:'/models/yolo-doors-int8.onnx'});
  if(exportData){let encoded='';for(let i=0;i<seg.mask.length;i+=8192)encoded+=String.fromCharCode(...seg.mask.subarray(i,i+8192));return {exportData:{width:seg.width,height:seg.height,mask:btoa(encoded),boxes,stats:seg.stats}};}
- const traceStart=performance.now(),recognized=geometryFromSegmentation(seg,boxes,{imageGray:imageGrayFromImageData(canvas.getContext('2d').getImageData(0,0,seg.width,seg.height))}),geometryMs=performance.now()-traceStart;
- const original=geometryFromSegmentation(seg,boxes,{imageGray:imageGrayFromImageData(canvas.getContext('2d').getImageData(0,0,seg.width,seg.height)),orthogonalize:false,mergeCollinear:false,filterSmallContours:false});
+ const rgba=canvas.getContext('2d').getImageData(0,0,seg.width,seg.height);
+ const gray=imageGrayFromImageData(rgba);
+ let arcSession=null,arcScores=new Map();
+ try{const o=globalThis.ort||window.ort; if(o&&o.InferenceSession){arcSession=await o.InferenceSession.create(new URL('/models/door-arc.onnx',location.href).href,{executionProviders:['wasm']});}}catch(e){console.warn('[arc]',e);}
+ if(arcSession&&globalThis.ort&&globalThis.ort.Tensor){const T=globalThis.ort.Tensor;
+  for(const b of boxes){try{const arr=arcCropTensor(rgba,b,64,.6); if(!arr)continue;
+   const inp=new T(new Float32Array(arr),[1,3,64,64],'float32');
+   const out=await arcSession.run({input:inp});
+   const lg=out.logits||out[Object.keys(out)[0]];
+   if(lg&&lg.data&&lg.data.length>=2){arcScores.set(b.x+','+b.y+','+b.w+','+b.h,1/(1+Math.exp(-(lg.data[1]-lg.data[0]))));}
+  }catch(e){}}}
+ const arcClassifier=arcScores.size?((b)=>arcScores.get(b.x+','+b.y+','+b.w+','+b.h)??NaN):undefined;
+ const arcDebug={boxes:boxes.length,scored:arcScores.size,sample:[...arcScores.values()].slice(0,5)};
+ const traceStart=performance.now(),recognized=geometryFromSegmentation(seg,boxes,{imageGray:gray,arcClassifier}),geometryMs=performance.now()-traceStart;
+ const original=geometryFromSegmentation(seg,boxes,{imageGray:gray,arcClassifier,orthogonalize:false,mergeCollinear:false,filterSmallContours:false});
  const {frame}=recognized,{contours}=recognized.lines,width=knownWidth,depth=width*frame.h/frame.w;
  // JSON 往返模拟项目保存；只测内存中的对象会漏掉窗字段在保存链上的丢失。
  const home=JSON.parse(JSON.stringify(homeFromRecognition(recognized,width,depth,{height:2.7})));
@@ -111,6 +125,6 @@ async function probeInBrowser(baselineURL,exportData=false,knownWidth=10){
  studio.stop();
  const metrics=(build,render)=>({buildMs:build.ms,buildSamples:build.samples,frameMs:render.ms,frameSamples:render.samples,meshCount:count(build.geometry,o=>o.isMesh),wallMeshes:count(build.geometry,o=>o.userData.wall),drawCalls:render.drawCalls,triangles:render.triangles});
  const stepStats=rings=>{const lens=[];for(const ring of rings){const n=ring.length;for(let i=0;i<n;i++){const a=ring[i],b=ring[(i+1)%n],l=Math.hypot(b[0]-a[0],b[1]-a[1]);lens.push(l);}}const sorted=[...lens].sort((x,y)=>x-y),under8=lens.filter(l=>l<8).length;return {edges:lens.length,under3:lens.filter(l=>l<3).length,under6:lens.filter(l=>l<6).length,under8,under8Ratio:under8/lens.length,under10:lens.filter(l=>l<10).length,min:sorted[0],median:median(sorted),max:sorted.at(-1)};};
- return {imgSize:[seg.width,seg.height],segMs,rooms:home.rooms.length,roomAudit,doors:home.doors.length,doorAudit,doorDetections:boxes.filter(b=>b.cls==='door'),homeDoors:home.doors,windowsRaw:boxes.filter(b=>b.cls==='window'),windows:home.windows.length,windowMeshCount,windowAudit,windowsAllValid,bayWindows,bayFloorAudit,noExposedBayFloors,edges:stepStats(contours.flatMap(c=>[c.outer,...c.holes])),contoursRaw:contours.map(c=>({outer:c.outer,holes:c.holes})),selection:home.selection,homeBlocks:home.walls.blocks.length,homeContours:contours.length,holes:contours.reduce((s,c)=>s+c.holes.length,0),vertices:contours.reduce((s,c)=>s+c.outer.length+c.holes.reduce((a,h)=>a+h.length,0),0),orthogonalization:{enabled:true,originalVertices:original.lines.contours.reduce((s,c)=>s+c.outer.length+c.holes.reduce((a,h)=>a+h.length,0),0),originalArea:original.lines.contours.reduce((s,c)=>s+Math.abs(signedArea(c.outer))-c.holes.reduce((n,h)=>n+Math.abs(signedArea(h)),0),0)},geometryMs,contourArea:contours.reduce((sum,s)=>sum+Math.abs(signedArea(s.outer))-s.holes.reduce((n,h)=>n+Math.abs(signedArea(h)),0),0),maskFidelity:{precision:tp/(tp+fp),recall:tp/(tp+fn),extraPixels:fp,missedPixels:fn},thickness:{min:thickness[0],median:median(thickness),max:thickness.at(-1)},current:metrics(current,currentRender),baseline:baseline?metrics(baseline,baselineRender):null,uiFlow,images,svg};
+ return {arcDebug,imgSize:[seg.width,seg.height],segMs,rooms:home.rooms.length,roomAudit,doors:home.doors.length,doorAudit,doorDetections:boxes.filter(b=>b.cls==='door'),homeDoors:home.doors,windowsRaw:boxes.filter(b=>b.cls==='window'),windows:home.windows.length,windowMeshCount,windowAudit,windowsAllValid,bayWindows,bayFloorAudit,noExposedBayFloors,edges:stepStats(contours.flatMap(c=>[c.outer,...c.holes])),contoursRaw:contours.map(c=>({outer:c.outer,holes:c.holes})),selection:home.selection,homeBlocks:home.walls.blocks.length,homeContours:contours.length,holes:contours.reduce((s,c)=>s+c.holes.length,0),vertices:contours.reduce((s,c)=>s+c.outer.length+c.holes.reduce((a,h)=>a+h.length,0),0),orthogonalization:{enabled:true,originalVertices:original.lines.contours.reduce((s,c)=>s+c.outer.length+c.holes.reduce((a,h)=>a+h.length,0),0),originalArea:original.lines.contours.reduce((s,c)=>s+Math.abs(signedArea(c.outer))-c.holes.reduce((n,h)=>n+Math.abs(signedArea(h)),0),0)},geometryMs,contourArea:contours.reduce((sum,s)=>sum+Math.abs(signedArea(s.outer))-s.holes.reduce((n,h)=>n+Math.abs(signedArea(h)),0),0),maskFidelity:{precision:tp/(tp+fp),recall:tp/(tp+fn),extraPixels:fp,missedPixels:fn},thickness:{min:thickness[0],median:median(thickness),max:thickness.at(-1)},current:metrics(current,currentRender),baseline:baseline?metrics(baseline,baselineRender):null,uiFlow,images,svg};
 }
 main().catch(error=>{console.error(error);process.exitCode=1;});

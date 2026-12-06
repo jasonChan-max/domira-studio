@@ -10,7 +10,7 @@ import {clipBayFloorPolygons} from './bay-window.js';
 export function geometryFromSegmentation(result,boxes,options={}){
  const {mask,width,height}=result,minLength=Math.max(18,Math.round(Math.max(width,height)*.03));
  const openings=selectOpenings(boxes,mask,width,height);
- const classified=classifyOpenings(openings,mask,width,height,options.imageGray);
+ const classified=classifyOpenings(openings,mask,width,height,options.imageGray,options.arcClassifier);
  const doorClass=filterDoorsByMaskClass(classified.doors,mask,width,height);
  const vetoedWindows=doorClass.rejected.filter(b=>b.originalClass==='window');
  const lines=wallLinesFromMask(mask,width,height,{minLenH:minLength,minLenV:minLength,gap:8});

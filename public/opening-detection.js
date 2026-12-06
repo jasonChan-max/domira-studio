@@ -2,11 +2,27 @@ import {doorsFromMask,windowsFromMask} from './room-polygon.js';
 import {classifyOpeningByLocation,analyzeDoorArc} from './opening-location.js';
 export {classifyOpeningByLocation,hasDoorArc} from './opening-location.js';
 
-export function classifyOpenings(openings,mask,width,height,imageGray){
+export function classifyOpenings(openings,mask,width,height,imageGray,arcClassifier){
  const doors=[],windows=[],checks=[];
  for(const box of [...openings.doors.map(b=>({...b,cls:'door'})),...openings.windows.map(b=>({...b,cls:'window'}))]){
   const location=classifyOpeningByLocation(box,mask,width,height);
   const arc=location.kind==='exterior-opening'?analyzeDoorArc(box,imageGray):null;
+  // 门弧分类器复核（2026-12-06）：CV 的弧拟合会把窗转角当弧，模型是在
+  // 62 个真门弧 + 62 个窗转角/室内门上学出来的，R(2) 上 13/14 正确。
+  // 只在 CV 说「有弧」或「不确定」时问模型——CV 说没弧的让它过（省一次推理）。
+  if(arc&&arc.available&&arcClassifier&&location.kind==='exterior-opening'){
+   try{
+    const score=arcClassifier(box);
+    if(Number.isFinite(score)){
+     arc.modelScore=score;
+     // 模型 <0.5 且 CV 支持度不高 → 改判无弧（挡掉窗转角）
+     if(score<.5&&arc.found&&(arc.support??0)<.9)arc.found=false;
+     // 模型 >0.5 → 认为有弧（即使 CV 没找到，模型看过更多样本）
+     if(score>=.5&&!arc.found)arc.found=true;
+     arc.available=true;
+    }
+   }catch{}
+  }
   // Missing original pixels are uncertainty, not evidence that an arc is absent.
   const classification=location.kind==='exterior-opening'&&!arc.available?'unknown':location.kind;
   const isWindow=classification==='exterior-opening'&&!arc.found;

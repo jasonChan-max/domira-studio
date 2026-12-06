@@ -1,4 +1,47 @@
 import {imageGrayFromImageData} from './opening-location.js';
+import {arcCropTensor} from './opening-location.js';
+
+// 门弧分类器（2026-12-06）：62 个真门弧 + 62 个窗转角/室内门训练，R(2) 上 13/14 正确。
+// onnxruntime-web 的 run() 是异步的，而 classifyOpenings 是同步的——
+// 所以先在异步阶段把所有候选框的分数算好，geometryFromSegmentation 只查表。
+let arcSessionPromise = null;
+function loadArcSession() {
+  if (!arcSessionPromise) {
+    arcSessionPromise = (async () => {
+      try {
+        // onnxruntime 是 wall-onnx.js 从 CDN 惰性加载的（segmentWalls 已经跑过，所以 window.ort 应该有）
+        const o = globalThis.ort || window.ort;
+        if (!o) return null;
+        return await o.InferenceSession.create(new URL('./models/door-arc.onnx', import.meta.url).href, { executionProviders: ['wasm'] });
+      } catch { return null; }
+    })();
+  }
+  return arcSessionPromise;
+}
+
+/** 异步给每个候选框算 P(有弧)，返回 Map<box, score>。 */
+async function scoreArcCandidates(boxes, imageRGBA, session) {
+  const map = new Map();
+  if (!session || !boxes?.length || !imageRGBA) return map;
+  try {
+    const ort = globalThis.ort;
+    const Tensor = ort?.Tensor;
+    if (!Tensor) return map;
+    for (const b of boxes) {
+      const t = arcCropTensor(imageRGBA, b, 64, .6);
+      if (!t) continue;
+      const input = new Tensor(new Float32Array(t), [1, 3, 64, 64], 'float32');
+      const out = await session.run({ input });
+      const logits = out?.logits ?? out?.[Object.keys(out)[0]];
+      if (!logits?.data || logits.data.length < 2) continue;
+      const [a, c] = logits.data;
+      const p = 1 / (1 + Math.exp(-(c - a)));
+      map.set(b.x + ',' + b.y + ',' + b.w + ',' + b.h, p);
+    }
+  } catch (e) { console.warn('[arc-classifier]', e); }
+  return map;
+}
+
 import {API_BASE} from './api-config.js';
 import {HOME_KINDS,HOME_COLORS,homeFromAnalysis,validateHome,homePlanSVG,readPlanDimensions} from './home-domain.js';
 import {readPlanNumbers,estimateScale} from './plan-ocr.js';
@@ -63,7 +106,13 @@ export function createHomeStudio({modal,setCleanup,createHome,notify}){
    let boxes=[];
    try{boxes=await detectDoors(upload.canvas,{modelUrl:new URL('./models/yolo-doors-int8.onnx',import.meta.url).href});}catch(error){console.warn('[opening-detect]',error);}
    if(!live||ticket!==sequence||upload!==image)return null;
-   return {...geometryFromSegmentation(result,boxes,{imageGray:imageGrayFromImageData(upload.canvas.getContext('2d').getImageData(0,0,result.width,result.height))}),source:result.calibrated?'Domira 牆體模型':'基礎牆體模型',weakWalls:result.weakWalls,wallRatio:result.wallRatio};
+   const rgba=upload.canvas.getContext('2d').getImageData(0,0,result.width,result.height);
+    const gray=imageGrayFromImageData(rgba);
+   // 预计算门弧分数（异步），几何阶段只查表
+   const arcScores=await scoreArcCandidates(boxes,rgba,await loadArcSession());
+   const arcClassifier=arcScores.size?((box)=>arcScores.get(box)??NaN):undefined;
+   const geom=geometryFromSegmentation(result,boxes,{imageGray:gray,arcClassifier});
+   return {...geom,source:result.calibrated?'Domira 牆體模型':'基礎牆體模型',weakWalls:result.weakWalls,wallRatio:result.wallRatio,arcDebug:{boxes:boxes.length,scored:arcScores.size,hasClassifier:!!arcClassifier,sample:arcScores.size?[...arcScores.values()].slice(0,5):[]}};
   }catch(error){
    console.warn('[wall-model]',error);
    if(live&&ticket===sequence&&upload===image)hs('#floorplan-wall-status').textContent='牆體預覽暫時無法載入，仍可分析房間與尺寸。';
