@@ -40,7 +40,7 @@ export function wallContoursFromMask(mask,width,height,{epsilon=1,orthogonalize=
  // 已经稀疏的轮廓不必再拟合一次，避免干净小户型为了省几个点而改变真实墙角。
  if(mergeCollinear&&vertexCount(baseline)>120){
   const fitted=mergeCollinearWallContours(filtered.contours,{maxJitter:Math.max(1,Math.min(6,thickness/2))});
-  const useDespike=vertexCount(baseline)>400;
+  const useDespike=vertexCount(baseline)>300;
   const despiked=useDespike?removeShortDiagonals(fitted,{maxDiag:8,maxLossRatio:.02}).shapes:fitted;
   const candidate=orthogonalize?orthogonalizeWallContours(despiked,{maxDeviation:deviation,maxLossRatio:.02}):despiked;
   const before=wallMaskFidelity(baseline,mask,width,height),after=wallMaskFidelity(candidate,mask,width,height);
