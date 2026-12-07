@@ -41,7 +41,7 @@ export function wallContoursFromMask(mask,width,height,{epsilon=1,orthogonalize=
  if(mergeCollinear&&vertexCount(baseline)>120){
   const fitted=mergeCollinearWallContours(filtered.contours,{maxJitter:Math.max(1,Math.min(6,thickness/2))});
   const useDespike=vertexCount(baseline)>400;
-  const despiked=useDespike?removeShortDiagonals(fitted,{maxDiag:4,maxLossRatio:.02}).shapes:fitted;
+  const despiked=useDespike?removeShortDiagonals(fitted,{maxDiag:8,maxLossRatio:.02}).shapes:fitted;
   const candidate=orthogonalize?orthogonalizeWallContours(despiked,{maxDeviation:deviation,maxLossRatio:.02}):despiked;
   const before=wallMaskFidelity(baseline,mask,width,height),after=wallMaskFidelity(candidate,mask,width,height);
   // 面积相等不代表覆盖相等；实际栅格覆盖也必须过线，才能替换原来的轮廓。
@@ -55,6 +55,9 @@ export function wallContoursFromMask(mask,width,height,{epsilon=1,orthogonalize=
   fitFidelity={before,after};
  }
  Object.defineProperty(result,'diagnostics',{value:{medianThickness:thickness,areaThreshold:thickness*thickness,removed:filtered.removed,filledHoles:filtered.filledHoles,mergeCollinear,fitApplied,baselineVertices:vertexCount(baseline),fitFidelity}});
+ // 2026-12-07：把去锯齿的判定依据挂到结果上（可枚举），probe 才能读到。
+ result.baselineVertices=vertexCount(baseline);
+ result.despikeApplied=typeof useDespike!=='undefined'?useDespike:null;
  return result;
 }
 
