@@ -34,6 +34,20 @@ export function homeFromRecognition(result,width,depth,options={}){
  home.rooms=home.rooms.filter(r=>Math.min(r.width,r.depth)>=.6);
  if(!home.rooms.length)throw new Error('没有短边达到 0.6m 的有效房间，请核对比例尺或图纸');
  home.rooms.forEach((r,i)=>{r.id='space-'+i;});
+ // 2026-12-07：房间多边形沿墙中线画，含半个墙厚。用户要「净面积」（和图上标注对得上），
+ // 在 home.walls 建好之后统一扣掉——形状（polygon）不动，只改 area_sqm。
+ // 墙厚取 blocks 的短边中位数（米）。
+ const wallBlocks=home.walls?.blocks||[];
+ // home.walls.blocks 已经带 thickness（米，见 home-domain.js 第 721 行），直接用。
+ const wallTs=wallBlocks.map(b=>b&&b.thickness).filter(v=>Number.isFinite(v)&&v>0).sort((a,b)=>a-b);
+ const wallT=wallTs.length?wallTs[Math.floor(wallTs.length/2)]:0;
+ if(wallT>0)for(const r of home.rooms){
+  const poly=r.polygon||[];
+  let peri=0;
+  for(let i=0;i<poly.length;i++){const a=poly[i],b=poly[(i+1)%poly.length];peri+=Math.hypot(b[0]-a[0],b[1]-a[1]);}
+  const net=(r.area_sqm||0)-peri*wallT/2;
+  if(net>0.1)r.area_sqm=Math.round(net*1000)/1000;
+ }
  home.summary='房間位置與形狀由分割模型直接從圖上辨識（'+home.rooms.length+' 間），不是 AI 目測的矩形。';
  home.selection={...result.selection,rooms:{...result.selection?.rooms,removedBelowMinimum:rejected.map(r=>({name:r.name,width:r.width,depth:r.depth})),kept:home.rooms.length}};
  home.windowSource=result.windowSource;

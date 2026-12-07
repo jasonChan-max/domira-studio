@@ -611,6 +611,20 @@ export function roomsFromPolygons(polys,segW,segH,width,depth,options={}){
  const bcx=frame?Number(frame.x)+bw/2:(bx0+bx1)/2;
  const bcy=frame?Number(frame.y)+bh/2:(by0+by1)/2;
  const sx=W/bw,sy=D/bh;
+ // 2026-12-07：房间多边形沿墙中线画，polygonArea 得到的是「套内」（含半墙厚）。
+ // 用户要「净面积」（和图上标注对得上），所以按 周长 × 半墙厚 扣掉。
+ // 形状（polygon）不动——只改 area_sqm 这个数字。
+ const wallThicknessM=(()=>{
+  const blocks=(options.walls&&options.walls.blocks)||[];
+  // blocks 的厚度没有 thickness 字段——是矩形的短边（和 probe 同一口径）。
+  const ts=blocks.map(b=>{if(!b)return 0;
+   const w=Math.abs((b.x1!==undefined?b.x1:b.x)-b.x),h=Math.abs((b.y1!==undefined?b.y1:b.y)-b.y);
+   return Math.min(w||Infinity,h||Infinity);}).filter(v=>Number.isFinite(v)&&v>0).sort((a,b)=>a-b);
+  if(!ts.length)return 0;
+  const median=ts[Math.floor(ts.length/2)];
+  return median*Math.min(Math.abs(sx)||1,Math.abs(sy)||1);
+ })();
+ const ringPerimeter=ring=>{let s=0;for(let i=0;i<ring.length;i++){const a=ring[i],b=ring[(i+1)%ring.length];s+=Math.hypot(b[0]-a[0],b[1]-a[1]);}return s;};
  const rooms=[];
  use.forEach((p,index)=>{
   const pts=p.polygon;
@@ -640,10 +654,10 @@ export function roomsFromPolygons(polys,segW,segH,width,depth,options={}){
    depth:roundHome(rd),
    height:Number(options.height)||2.7,
    confidence:'medium',
-   notes:'形狀取自模型辨識的房間輪廓；名稱與用途請自行核對。',
+   notes:'形狀取自模型辨識的房間輪廓；面積為淨面積（已扣半個牆厚）；名稱與用途請自行核對。',
    openings:[],
    adjacent:[],
-   area_sqm:roundHome(polygonArea(poly)),
+   area_sqm:roundHome(Math.max(0.1,polygonArea(poly)-ringPerimeter(poly)*wallThicknessM/2)),
    polygon:poly,
    items:[],
   });
