@@ -7,7 +7,7 @@
 // 演算法：
 //   1. 連通域標記（BFS，迭代不用遞歸，2000×2000 也不會爆棧）
 //   2. 每個連通域取邊界像素，用 Moore 鄰域追外輪廓
-//   3. Douglas–Peucker 簡化（epsilon 取周長 0.8%，和 Python 驗證版一致）
+//   3. 受边界偏移与面积约束的轴向合并，避免 DP 把像素阶梯连成穿墙的长斜边
 //   4. 鞋帶公式算面積，再按 Pick's theorem 補回周長的一半
 //
 // 座標是「mask 像素座標」，轉成公尺由呼叫方按比例尺處理。
@@ -16,7 +16,6 @@ const FLOOR_CLASS = 0;
 
 export function roomsFromMask(mask, width, height, options = {}) {
   const minAreaRatio = options.minAreaRatio ?? 0.01;
-  const epsilonRatio = options.epsilonRatio ?? 0.008;
 
   const n = width * height;
   const label = new Int32Array(n).fill(-1);
@@ -106,7 +105,10 @@ export function roomsFromMask(mask, width, height, options = {}) {
     if (sizes[id] < minArea) continue;
     const contour = traceContour(label, width, height, id);
     if (contour.length < 4) continue;
-    const simplified = simplifyClosed(contour, epsilonRatio);
+    const simplified = orthogonalizeRooms(contour, {
+      maxDeviation: options.maxDeviation ?? 2,
+      maxAreaLoss: options.maxAreaLoss ?? 0.03,
+    }).ring;
     if (simplified.length < 3) continue;
     // 像素輪廓的頂點落在像素中心，直接算面積會少掉周長的一半（30×30 的方框
     // 只追出 29×29，誤差 6.6%）。按 Pick's theorem 補回 B/2。
@@ -423,39 +425,249 @@ function traceContour(label, width, height, id) {
   return contour;
 }
 
-function simplifyClosed(points, epsilonRatio) {
-  let perimeter = 0;
-  for (let i = 0; i < points.length; i++) {
-    const a = points[i], b = points[(i + 1) % points.length];
-    perimeter += Math.hypot(b[0] - a[0], b[1] - a[1]);
+
+// 容差同时约束两个方向，避免只检原顶点、却让新墙边跨过凹角。
+// 面积预算以原始轮廓的相对变化计算（0.03 表示 3%），不能沿用 DP 已经改变的形状。
+export function orthogonalizeRooms(ring, {maxDeviation = 2, maxAreaLoss = 0.03} = {}) {
+  if (!Number.isFinite(maxDeviation) || maxDeviation < 0 ||
+      !Number.isFinite(maxAreaLoss) || maxAreaLoss < 0 || maxAreaLoss > 1) {
+    throw new RangeError('房间正交化容差无效');
   }
-  const eps = Math.max(0.5, perimeter * epsilonRatio);
-  let far = 0, best = -1;
-  for (let i = 1; i < points.length; i++) {
-    const d = Math.hypot(points[i][0] - points[0][0], points[i][1] - points[0][1]);
-    if (d > best) { best = d; far = i; }
+  const original = Array.isArray(ring) ? ring.map(p => Array.isArray(p) ? p.slice() : p) : [];
+  const fallback = () => ({ring: original, applied: false, areaDelta: 0});
+  if (original.length < 3 || original.some(p => !Array.isArray(p) || p.length !== 2 || !p.every(Number.isFinite))) {
+    return fallback();
   }
-  const a = dp(points.slice(0, far + 1), eps);
-  const b = dp(points.slice(far).concat([points[0]]), eps);
-  return a.concat(b.slice(1, b.length - 1));
+  const area = Math.abs(shoelace(original));
+  if (area < 1e-9) return fallback();
+  const source = cleanRoomRing(original, false);
+  const basis = [];
+  const step = Math.min(1, maxDeviation * 2);
+  let generated = 0;
+  for (let i = 0; i < source.length; i++) {
+    const a = source[i], b = source[(i + 1) % source.length];
+    const dx = b[0] - a[0], dy = b[1] - a[1];
+    basis.push(a.slice());
+    if (dx === 0 || dy === 0) continue;
+    if (step === 0) return fallback();
+    const count = Math.ceil(Math.max(Math.abs(dx), Math.abs(dy)) / step);
+    // 极小容差不能靠无限细分换取假成功，无法安全处理时保留原始轮廓。
+    generated += count;
+    if (generated > 100000) return fallback();
+    for (let k = 0; k < count; k++) {
+      const x0 = a[0] + dx * k / count;
+      const y0 = a[1] + dy * k / count;
+      const x1 = k + 1 === count ? b[0] : a[0] + dx * (k + 1) / count;
+      const y1 = k + 1 === count ? b[1] : a[1] + dy * (k + 1) / count;
+      // 半步交错让新增、删去的三角形相互抵消，不把整条斜边挪向一侧。
+      basis.push([(x0 + x1) / 2, y0], [(x0 + x1) / 2, y1], [x1, y1]);
+    }
+  }
+  const exact = separateRoomTouches(cleanRoomRing(basis), Math.min(0.25, maxDeviation / 4));
+  const acceptable = candidate => {
+    if (candidate.length < 4 || Math.sign(shoelace(candidate)) !== Math.sign(shoelace(original))) return false;
+    const delta = Math.abs(Math.abs(shoelace(candidate)) - area) / area;
+    if (delta > maxAreaLoss + 1e-12 || !simpleRoomRing(candidate)) return false;
+    return roomBoundaryWithin(candidate, source, maxDeviation) && roomBoundaryWithin(source, candidate, maxDeviation);
+  };
+  // 窄房间或密集凹角不能为了少几个点而塌缩；依次收紧合并带宽。
+  for (const tolerance of [maxDeviation, maxDeviation / 2, 0]) {
+    const candidate = mergeRoomAxisRuns(exact, tolerance);
+    if (acceptable(candidate)) {
+      return {ring: candidate, applied: true, areaDelta: Math.abs(Math.abs(shoelace(candidate)) - area) / area};
+    }
+  }
+  return fallback();
 }
 
-function dp(points, eps) {
-  if (points.length < 3) return points.slice();
-  let maxD = 0, idx = 0;
-  const [x0, y0] = points[0];
-  const [x1, y1] = points[points.length - 1];
-  const dx = x1 - x0, dy = y1 - y0;
-  const len = Math.hypot(dx, dy) || 1;
-  for (let i = 1; i < points.length - 1; i++) {
-    const d = Math.abs(dy * (points[i][0] - x0) - dx * (points[i][1] - y0)) / len;
-    if (d > maxD) { maxD = d; idx = i; }
+function cleanRoomRing(ring, collinear = true) {
+  const points = [];
+  for (const p of ring) {
+    const last = points.at(-1);
+    if (!last || last[0] !== p[0] || last[1] !== p[1]) points.push(p.slice());
   }
-  if (maxD <= eps) return [points[0], points[points.length - 1]];
-  const left = dp(points.slice(0, idx + 1), eps);
-  const right = dp(points.slice(idx), eps);
-  return left.slice(0, -1).concat(right);
+  if (points.length > 1 && points[0][0] === points.at(-1)[0] && points[0][1] === points.at(-1)[1]) points.pop();
+  if (!collinear) return points;
+  let changed = true;
+  while (changed && points.length > 2) {
+    changed = false;
+    for (let i = points.length - 1; i >= 0; i--) {
+      const a = points[(i + points.length - 1) % points.length], b = points[i], c = points[(i + 1) % points.length];
+      const forward = (b[0] - a[0]) * (c[0] - b[0]) + (b[1] - a[1]) * (c[1] - b[1]) >= 0;
+      if (forward && ((a[0] === b[0] && b[0] === c[0]) || (a[1] === b[1] && b[1] === c[1]))) {
+        points.splice(i, 1);
+        changed = true;
+      }
+    }
+    if (!changed) {
+      for (let i = points.length - 1; i >= 0; i--) {
+        const a = points[(i + points.length - 1) % points.length], b = points[i], c = points[(i + 1) % points.length];
+        const collinear = (a[0] === b[0] && b[0] === c[0]) || (a[1] === b[1] && b[1] === c[1]);
+        if (collinear && Math.min(Math.hypot(b[0] - a[0], b[1] - a[1]), Math.hypot(c[0] - b[0], c[1] - b[1])) <= 1) {
+          points.splice(i, 1);
+          changed = true;
+        }
+      }
+    }
+  }
+  return points;
 }
+
+function separateRoomTouches(ring, distance) {
+  const affected = new Set();
+  for (let i = 0; i < ring.length; i++) {
+    const a = ring[i], b = ring[(i + 1) % ring.length], c = ring[(i + 2) % ring.length];
+    if ((b[0] - a[0]) * (c[0] - b[0]) + (b[1] - a[1]) * (c[1] - b[1]) < 0) {
+      affected.add(i);
+      affected.add((i + 1) % ring.length);
+    }
+    for (let j = i + 2; j < ring.length; j++) {
+      if (i === 0 && j === ring.length - 1) continue;
+      const p = ring[j], q = ring[(j + 1) % ring.length];
+      if (Math.max(Math.min(a[0], b[0]), Math.min(p[0], q[0])) <= Math.min(Math.max(a[0], b[0]), Math.max(p[0], q[0])) &&
+          Math.max(Math.min(a[1], b[1]), Math.min(p[1], q[1])) <= Math.min(Math.max(a[1], b[1]), Math.max(p[1], q[1]))) {
+        affected.add(i);
+        affected.add(j);
+      }
+    }
+  }
+  if (affected.size === 0 || distance === 0) return ring;
+  const direction = Math.sign(shoelace(ring));
+  const normals = ring.map((a, i) => {
+    const b = ring[(i + 1) % ring.length], dx = b[0] - a[0], dy = b[1] - a[1];
+    const length = Math.hypot(dx, dy), amount = affected.has(i) ? direction * distance : 0;
+    return [dy / length * amount, -dx / length * amount];
+  });
+  const result = [];
+  for (let i = 0; i < ring.length; i++) {
+    const a = ring[i], previous = (i + ring.length - 1) % ring.length;
+    const p = ring[previous], q = ring[(i + 1) % ring.length];
+    const before = normals[previous], after = normals[i];
+    if ((p[0] === a[0]) !== (a[0] === q[0])) {
+      result.push([a[0] + (p[0] === a[0] ? before[0] : after[0]), a[1] + (p[1] === a[1] ? before[1] : after[1])]);
+    } else {
+      // 像素中心轮廓会沿单像素细枝原路返回；只分开重合边，不能整段删掉细枝来冒充贴墙。
+      result.push([a[0] + before[0], a[1] + before[1]], [a[0] + after[0], a[1] + after[1]]);
+    }
+  }
+  return cleanRoomRing(result);
+}
+
+function mergeRoomAxisRuns(ring, tolerance) {
+  if (ring.length < 4) return ring.map(p => p.slice());
+  const nodes = ring.map((p, i) => {
+    const q = ring[(i + 1) % ring.length];
+    return {p: p.slice(), bounds: [Math.min(p[0], q[0]), Math.min(p[1], q[1]), Math.max(p[0], q[0]), Math.max(p[1], q[1])]};
+  });
+  nodes.forEach((n, i) => {
+    n.next = nodes[(i + 1) % nodes.length];
+    n.prev = nodes[(i + nodes.length - 1) % nodes.length];
+  });
+  let head = nodes[0], node = head, count = nodes.length, unchanged = 0;
+  while (count > 4 && unchanged < count) {
+    const a = node, b = a.next, c = b.next, d = c.next;
+    const horizontal = a.p[1] === b.p[1];
+    const axis = horizontal ? 0 : 1, cross = 1 - axis;
+    const sameAxis = c.p[cross] === d.p[cross];
+    const sameDirection = (b.p[axis] - a.p[axis]) * (d.p[axis] - c.p[axis]) > 0;
+    const bounds = [Math.min(a.bounds[0], b.bounds[0], c.bounds[0]), Math.min(a.bounds[1], b.bounds[1], c.bounds[1]),
+      Math.max(a.bounds[2], b.bounds[2], c.bounds[2]), Math.max(a.bounds[3], b.bounds[3], c.bounds[3])];
+    const low = bounds[cross + 2] - tolerance, high = bounds[cross] + tolerance;
+    if (sameAxis && sameDirection && low <= high) {
+      const lenA = Math.abs(b.p[axis] - a.p[axis]), lenC = Math.abs(d.p[axis] - c.p[axis]);
+      // 优先保留较长的实际墙线，只让端点沿相邻垂线滑动，不向全局网格吸附。
+      const preferred = lenA >= lenC ? a.p[cross] : c.p[cross];
+      const value = Math.max(low, Math.min(high, preferred));
+      const prev = a.prev.p[cross], next = d.next.p[cross];
+      const turnsBack = (a.p[cross] - prev) * (value - prev) < 0 || (next - d.p[cross]) * (next - value) < 0;
+      if (!turnsBack) {
+        a.p[cross] = value;
+        d.p[cross] = value;
+        a.bounds = bounds;
+        a.next = d;
+        d.prev = a;
+        if (head === b || head === c) head = a;
+        count -= 2;
+        unchanged = 0;
+        node = a.prev;
+        continue;
+      }
+    }
+    unchanged++;
+    node = node.next;
+  }
+  const result = [];
+  node = head;
+  do {
+    result.push(node.p);
+    node = node.next;
+  } while (node !== head);
+  return cleanRoomRing(result);
+}
+
+// 线段与胶囊（原边加容差圆盘）的交集是参数区间；覆盖整段才算贴墙，不能只抽查几个点。
+function roomBoundaryWithin(ring, target, tolerance) {
+  const slack = 1e-9;
+  for (let i = 0; i < ring.length; i++) {
+    const a = ring[i], b = ring[(i + 1) % ring.length];
+    const dx = b[0] - a[0], dy = b[1] - a[1], length2 = dx * dx + dy * dy;
+    if (length2 === 0) continue;
+    const intervals = [];
+    for (let j = 0; j < target.length; j++) {
+      const c = target[j], d = target[(j + 1) % target.length];
+      if (Math.max(a[0], b[0]) < Math.min(c[0], d[0]) - tolerance || Math.min(a[0], b[0]) > Math.max(c[0], d[0]) + tolerance ||
+          Math.max(a[1], b[1]) < Math.min(c[1], d[1]) - tolerance || Math.min(a[1], b[1]) > Math.max(c[1], d[1]) + tolerance) continue;
+      for (const p of [c, d]) {
+        const ox = a[0] - p[0], oy = a[1] - p[1];
+        const dot = ox * dx + oy * dy;
+        const disc = dot * dot - length2 * (ox * ox + oy * oy - tolerance * tolerance);
+        if (disc >= -slack) {
+          const root = Math.sqrt(Math.max(0, disc));
+          intervals.push([Math.max(0, (-dot - root) / length2), Math.min(1, (-dot + root) / length2)]);
+        }
+      }
+      const ux = d[0] - c[0], uy = d[1] - c[1], span2 = ux * ux + uy * uy;
+      if (span2 === 0) continue;
+      let lo = 0, hi = 1;
+      const clip = (origin, slope, min, max) => {
+        if (Math.abs(slope) < 1e-12) return origin >= min - slack && origin <= max + slack;
+        const t0 = (min - origin) / slope, t1 = (max - origin) / slope;
+        lo = Math.max(lo, Math.min(t0, t1));
+        hi = Math.min(hi, Math.max(t0, t1));
+        return lo <= hi + slack;
+      };
+      const ox = a[0] - c[0], oy = a[1] - c[1], limit = tolerance * Math.sqrt(span2);
+      if (clip(ox * ux + oy * uy, dx * ux + dy * uy, 0, span2) &&
+          clip(ox * uy - oy * ux, dx * uy - dy * ux, -limit, limit)) intervals.push([lo, hi]);
+    }
+    intervals.sort((p, q) => p[0] - q[0]);
+    let covered = 0;
+    for (const [lo, hi] of intervals) {
+      if (hi < lo - slack || hi < covered) continue;
+      if (lo > covered + slack) break;
+      covered = Math.max(covered, hi);
+    }
+    if (covered < 1 - slack) return false;
+  }
+  return true;
+}
+
+function simpleRoomRing(ring) {
+  for (let i = 0; i < ring.length; i++) {
+    const a = ring[i], b = ring[(i + 1) % ring.length];
+    if (a[0] !== b[0] && a[1] !== b[1]) return false;
+    const next = ring[(i + 2) % ring.length];
+    if ((b[0] - a[0]) * (next[0] - b[0]) + (b[1] - a[1]) * (next[1] - b[1]) < 0) return false;
+    for (let j = i + 2; j < ring.length; j++) {
+      if (i === 0 && j === ring.length - 1) continue;
+      const c = ring[j], d = ring[(j + 1) % ring.length];
+      if (Math.max(Math.min(a[0], b[0]), Math.min(c[0], d[0])) <= Math.min(Math.max(a[0], b[0]), Math.max(c[0], d[0])) &&
+          Math.max(Math.min(a[1], b[1]), Math.min(c[1], d[1])) <= Math.min(Math.max(a[1], b[1]), Math.max(c[1], d[1]))) return false;
+    }
+  }
+  return true;
+}
+
 
 /** 鞋帶公式（像素座標，回傳有符號面積）。 */
 export function shoelace(points) {
