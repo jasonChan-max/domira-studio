@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {repairWallGaps,filterFloorBoxes} from '../public/structure-repair.js';
 import {obliqueWindow} from '../public/oblique-window.js';
-import {protectBalcony,clipBayFloorPolygons} from '../public/bay-window.js';
+import {assessBayWindowSupport,protectBalcony,clipBayFloorPolygons} from '../public/bay-window.js';
+import {selectSupportedWindows} from '../public/plan-selection.js';
 import {filterDoorsByMaskClass,openingsToHome} from '../public/opening-detection.js';
 import {roomsFromMask} from '../public/room-polygon.js';
 import {scaleDetectedGeometry} from '../public/floorplan-geometry.js';
@@ -69,4 +70,35 @@ test('deep glazing with access preserves a balcony, shallow ledge remains a bay'
  const p={polygon:[[15,35],[85,35],[85,68],[15,68]],pixels:2000};
  assert.deepEqual(clipBayFloorPolygons([p],[{wallSupport:check}]).polygons,[p]);
  assert.equal(clipBayFloorPolygons([p],[{wallSupport:{bay}}]).polygons.length,0);
+});
+
+test('bay cropping removes new slivers but retains adjacent rooms beyond the seat',()=>{
+ const room=(x,y,w,h)=>({polygon:[[x,y],[x+w,y],[x+w,y+h],[x,y+h]],pixels:w*h});
+ const large=room(0,0,100,100),seat=room(100,12,20,77),behind=room(125,20,45,60);
+ const bay={floorClip:{x0:100,x1:120,y0:14,y1:87}};
+ const result=clipBayFloorPolygons([large,seat,behind],[{wallSupport:{bay}}]);
+ assert.deepEqual(result.polygons,[large,behind]);
+ assert.equal(result.changes.length,1);
+ assert.equal(result.changes[0].areaAfter,0);
+});
+
+test('only a detector-backed bay can recover a mixed door/glass return from pre-filter evidence',()=>{
+ const width=160,height=150,mask=new Uint8Array(width*height).fill(4);
+ for(let y=10;y<140;y++)for(let x=10;x<90;x++)mask[y*width+x]=x>=82?1:0;
+ for(let y=25;y<125;y++)for(let x=82;x<122;x++){
+  mask[y*width+x]=x<90||x>=116||y>=119?3:y<31?2:0;
+ }
+ const box={x:90,y:25,w:32,h:100,originalClass:'window',score:.8};
+ const wall={centerLine:86,thickness:8};
+ assert.equal(assessBayWindowSupport(mask,width,height,{...box,score:.1},wall),null);
+ const blocks=[{x0:82,x1:89,y0:10,y1:24}],frame={x:10,y:10,w:112,h:130};
+ const filtered=mask.map(v=>v===3?0:v);
+ const check=windowEvidence=>selectSupportedWindows(filtered,width,height,[box],frame,{blocks,windowEvidence});
+ assert.equal(check(null).windows.length,0);
+ const result=check(mask);
+ assert.equal(result.windows.length,1);
+ const bay=result.windows[0].wallSupport.bay;
+ assert.equal(bay.panels.length,3);
+ assert.deepEqual(bay.floorClip,bay.seatFootprint);
+ assert.equal(assessBayWindowSupport(mask.map(v=>v===2?4:v),width,height,box,wall),null);
 });
