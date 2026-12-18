@@ -743,6 +743,7 @@ function autofillDoors(rooms){
 
 function homeWindowsSVG(home,ox,oy,scale){return (home.windows||[]).filter(w=>[w.x,w.z,w.w,w.d].every(Number.isFinite)&&w.w>0&&w.d>0).map(w=>{
  const draw=(p,attribute='')=>{const x=ox+(p.x+home.width/2)*scale,y=oy+(p.z+home.depth/2)*scale;return '<rect '+attribute+' x="'+(x-p.w*scale/2).toFixed(1)+'" y="'+(y-p.d*scale/2).toFixed(1)+'" width="'+Math.max(2,p.w*scale).toFixed(1)+'" height="'+Math.max(2,p.d*scale).toFixed(1)+'" fill="#7eafbf" opacity=".85"/>';};
+ if(w.oblique)return '<polygon data-opening="window" points="'+w.oblique.map(([x,z])=>[(ox+(x+home.width/2)*scale).toFixed(1),(oy+(z+home.depth/2)*scale).toFixed(1)].join(',')).join(' ')+'" fill="#7eafbf"/>';
  if(!w.bay)return draw(w,'data-opening="window"');
  const seat=w.bay.seatFootprint;
  return '<g data-opening="window" data-window-kind="bay"><rect x="'+(ox+(seat.x0+home.width/2)*scale).toFixed(1)+'" y="'+(oy+(seat.y0+home.depth/2)*scale).toFixed(1)+'" width="'+((seat.x1-seat.x0)*scale).toFixed(1)+'" height="'+((seat.y1-seat.y0)*scale).toFixed(1)+'" fill="#d5ddd4"/>'+windowPanels(w).map(p=>draw(p)).join('')+'</g>';

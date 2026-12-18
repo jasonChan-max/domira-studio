@@ -80,8 +80,8 @@ const wallMaterial=new THREE.MeshStandardMaterial({color:'#d8ddd3',roughness:.82
   const top=Math.min(2.1,home.height-.15),sill=Math.min(.85,top-.2);
   if(top<=sill)continue;
   glassMaterial??=new THREE.MeshPhysicalMaterial({color:'#a5c5cf',transparent:true,opacity:.4,roughness:.15,metalness:.15,side:THREE.DoubleSide});
-  const pane=new THREE.Mesh(w.bay?buildBayGlassGeometry(w,top-sill):new THREE.BoxGeometry(w.horizontal?w.w:.07,top-sill,w.horizontal?.07:w.d),glassMaterial);
-  if(w.bay){pane.position.y=sill;pane.userData.windowKind='bay';pane.userData.paneCount=w.bay.panels.length;}else pane.position.set(w.x,(sill+top)/2,w.z);
+  const pane=new THREE.Mesh(w.bay||w.oblique?buildBayGlassGeometry(w,top-sill):new THREE.BoxGeometry(w.horizontal?w.w:.07,top-sill,w.horizontal?.07:w.d),glassMaterial);
+  if(w.bay||w.oblique){pane.position.y=sill;pane.userData.windowKind=w.bay?'bay':'oblique';pane.userData.paneCount=w.bay?.panels.length??1;}else pane.position.set(w.x,(sill+top)/2,w.z);
   pane.userData.window=true;group.add(pane);
  }
  for(const s of sceneWalls){if(s.kind==='door'){const top=Math.min(2.1,s.height-.15);segment(s,s.height-top,(s.height+top)/2);}else if(s.kind==='window'){const top=Math.min(2.1,s.height-.15),sill=Math.min(.85,top-.2);segment(s,sill,sill/2);segment(s,s.height-top,(s.height+top)/2);const glass=new THREE.MeshPhysicalMaterial({color:'#a5c5cf',transparent:true,opacity:.22,roughness:.15,metalness:.15,side:THREE.DoubleSide});segment(s,top-sill,(top+sill)/2,glass);}else{

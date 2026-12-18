@@ -57,32 +57,65 @@ export function assessBayWindowSupport(mask,width,height,box,wall){
  if(!repeatedSamples(evidence))return null;
  const root=median(evidence.map(s=>s.root.center)),front=median(evidence.map(s=>s.front.center)),thickness=median(evidence.map(s=>s.front.thickness));
  if(sign*(front-root)<Math.max(3,thickness))return null;
- const capSupport=along=>{
+ const capSupport=(along,allowDoor=false)=>{
   let best=0;
   for(let offset=-Math.ceil(thickness);offset<=Math.ceil(thickness);offset++){
-   let count=0;for(let n=1;n<=7;n++)count+=Number(at(along+offset,root+(front-root)*n/8)===3);
+   let count=0;for(let n=1;n<=7;n++){
+    const value=at(along+offset,root+(front-root)*n/8);
+    count+=Number(value===3||allowDoor&&value===2);
+   }
    best=Math.max(best,count/7);
   }
   return best;
  };
- const endA=capSupport(start),endB=capSupport(start+length);if(endA<.6||endB<.6)return null;
+ const endA=capSupport(start),endB=capSupport(start+length);
+ if(endA<.6||endB<.6){
+  // A return may be labelled door. Require the opposite glass return, a
+  // detector proposal and repeated root/front measurements before using it.
+  if(box.originalClass!=='window'||!(box.score>=.5)||evidence.length<5||Math.max(endA,endB)<.7||
+     Math.min(capSupport(start,true),capSupport(start+length,true))<=.5)return null;
+ }
  const half=thickness/2;
  const footprint=horizontal?rect(start,front-half,start+length,front+half):rect(front-half,start,front+half,start+length);
  const arms=[start,start+length].map(along=>({horizontal:!horizontal,footprint:horizontal?rect(along-half,root,along+half,front):rect(root,along-half,front,along+half)}));
  const seat=horizontal?rect(start-half,root,start+length+half,front+sign*half):rect(root,start-half,front+sign*half,start+length+half);
- const clip=horizontal?rect(start-half,sign>0?root:0,start+length+half,sign>0?height:root):rect(sign>0?root:0,start-half,sign>0?width:root,start+length+half);
+ const clip={...seat};
  return {valid:true,onExteriorWall:true,endA:true,endB:true,outsideSide:sign,footprint,
   bay:{side:horizontal?(sign>0?'bottom':'top'):(sign>0?'right':'left'),rootLine:root,frontLine:front,projection:Math.abs(front-root),thickness,panels:[{horizontal,footprint},...arms],seatFootprint:seat,floorClip:clip,evidence,capSupport:{endA,endB}}};
 }
 
+// A deep glazed space with a real entrance across its root is walkable.
+// Keep the front window but do not build a seat across the balcony.
+export function protectBalcony(check,doors){
+ const bay=check.bay;
+ if(!bay)return check;
+ const front=bay.panels[0],f=front.footprint,h=front.horizontal;
+ const start=h?f.x0:f.y0,end=h?f.x1:f.y1,length=end-start;
+ const depth=bay.projection;
+ if(depth<length*.35||depth<3*bay.thickness)return check;
+ const access=doors.some(d=>{
+  if((d.w>=d.h)!==h||d.originalClass!=='door')return false;
+  const a=h?d.x:d.y,b=a+(h?d.w:d.h),normal=h?d.y+d.h/2:d.x+d.w/2;
+  return Math.abs(normal-bay.rootLine)<=Math.max(bay.thickness,Math.min(d.w,d.h))&&Math.min(b,end)-Math.max(a,start)>length*.25;
+ });
+ return access?{...check,bay:null,balcony:true}:check;
+}
+
 export function clipBayFloorPolygons(polygons,windows){
  let result=polygons;const changes=[];
+ // Keep the same 1% floor-area minimum used by roomsFromMask when clipping
+ // splits off new fragments. Untouched rooms are never re-filtered.
+ const minArea=.01*polygons.reduce((sum,p)=>sum+(p.pixels||0),0);
  for(const [windowIndex,w] of windows.entries()){
   const clip=w.wallSupport?.bay?.floorClip;if(!clip)continue;
   result=result.flatMap((p,index)=>{
    const before=Math.abs(signedArea(p.polygon));let parts=clipping.difference([p.polygon],[ring(clip)]);
    let after=parts.reduce((sum,part)=>sum+Math.abs(signedArea(part[0])),0);
    if(before-after<1e-6)return [p];
+   if(parts.length>1){
+    parts=parts.filter(part=>Math.abs(signedArea(part[0]))>=minArea);
+    after=parts.reduce((sum,part)=>sum+Math.abs(signedArea(part[0])),0);
+   }
    if(after<before*.05){parts=[];after=0;}
    changes.push({windowIndex,index,bbox:p.bbox,areaBefore:before,areaAfter:after,action:parts.length?'裁去飘窗窗台范围内的地板':'排除被当作独立房间的飘窗地板'});
    // 三面玻璃围住的是窗台，不是可步入的独立房间；裁切延至屋外，不能留下一个被忽略的多边形内孔。

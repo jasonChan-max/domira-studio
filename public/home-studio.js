@@ -110,7 +110,7 @@ export function createHomeStudio({modal,setCleanup,createHome,notify}){
     const gray=imageGrayFromImageData(rgba);
    // 预计算门弧分数（异步），几何阶段只查表
    const arcScores=await scoreArcCandidates(boxes,rgba,await loadArcSession());
-   const arcClassifier=arcScores.size?((box)=>arcScores.get(box)??NaN):undefined;
+   const arcClassifier=arcScores.size?((box)=>arcScores.get([box.x,box.y,box.w,box.h].join(','))??NaN):undefined;
    const geom=geometryFromSegmentation(result,boxes,{imageGray:gray,arcClassifier});
    return {...geom,source:result.calibrated?'Domira 牆體模型':'基礎牆體模型',weakWalls:result.weakWalls,wallRatio:result.wallRatio,arcDebug:{boxes:boxes.length,scored:arcScores.size,hasClassifier:!!arcClassifier,sample:arcScores.size?[...arcScores.values()].slice(0,5):[]}};
   }catch(error){

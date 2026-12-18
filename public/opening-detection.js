@@ -1,8 +1,9 @@
 import {doorsFromMask,windowsFromMask} from './room-polygon.js';
 import {classifyOpeningByLocation,analyzeDoorArc} from './opening-location.js';
+import {obliqueWindow} from './oblique-window.js';
 export {classifyOpeningByLocation,hasDoorArc} from './opening-location.js';
 
-export function classifyOpenings(openings,mask,width,height,imageGray,arcClassifier){
+export function classifyOpenings(openings,mask,width,height,imageGray,arcClassifier,windowEvidence=mask){
  const doors=[],windows=[],checks=[];
  for(const box of [...openings.doors.map(b=>({...b,cls:'door'})),...openings.windows.map(b=>({...b,cls:'window'}))]){
   const location=classifyOpeningByLocation(box,mask,width,height);
@@ -25,8 +26,10 @@ export function classifyOpenings(openings,mask,width,height,imageGray,arcClassif
   }
   // Missing original pixels are uncertainty, not evidence that an arc is absent.
   const classification=location.kind==='exterior-opening'&&!arc.available?'unknown':location.kind;
-  const isWindow=classification==='exterior-opening'&&!arc.found;
+  const inclined=box.cls==='window'&&openings.windowSource==='yolo'&&obliqueWindow(windowEvidence,width,height,box);
+  const isWindow=inclined||(classification==='exterior-opening'&&!arc.found);
   const candidate={...box,cls:isWindow?'window':'door',classification,location,arc,originalClass:box.cls};
+  if(inclined)candidate.inclined=inclined;
   (isWindow?windows:doors).push(candidate);
   checks.push({box:{x:box.x,y:box.y,w:box.w,h:box.h},originalClass:box.cls,classification,adoptedClass:candidate.cls,location,arc});
  }
@@ -106,7 +109,8 @@ export function filterDoorsByMaskClass(doors, mask, width, height, { minWindowRa
    for (let x = x0; x <= x1; x++) { n++; if (mask[row + x] === WINDOW_CLASS) win++; }
   }
   const winRatio = n ? win / n : 0;
-  if (winRatio > minWindowRatio) rejected.push({ ...d, windowRatio: +winRatio.toFixed(3), rejectReason: '框內是窗，不是門洞' });
+  const entrance=d.originalClass==='door'&&d.score>=.6&&d.arc?.found&&d.arc.support>=.95&&d.arc.leafSupport>=.9;
+  if (winRatio > minWindowRatio&&!entrance) rejected.push({ ...d, windowRatio: +winRatio.toFixed(3), rejectReason: '框內是窗，不是門洞' });
   else kept.push(d);
  }
  return { doors: kept, rejected };
@@ -129,6 +133,9 @@ export function openingsToHome(openings,frame,width,depth){
   x:(b.cx-frame.x-frame.w/2)*width/frame.w,z:(b.cy-frame.y-frame.h/2)*depth/frame.h,
   w:b.w*width/frame.w,d:b.h*depth/frame.h,horizontal:!!b.horizontal,
  };
+ if(b.wallSupport?.oblique){
+  opening.oblique=b.wallSupport.oblique.map(([x,y])=>[(x-frame.x)*width/frame.w-width/2,(y-frame.y)*depth/frame.h-depth/2]);
+ }
  if(wallFootprint){
   // 分割连通域的质心未必等于 bbox 中心；洞口必须跟随实际玻璃的中心和长度，不能仅让两者长度数值相等。
   if(opening.horizontal){opening.z=(wallFootprint.y0+wallFootprint.y1)/2;opening.d=wallFootprint.y1-wallFootprint.y0;wallFootprint.x0=opening.x-opening.w/2;wallFootprint.x1=opening.x+opening.w/2;}

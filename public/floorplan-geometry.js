@@ -5,26 +5,32 @@ import {selectOpenings,classifyOpenings,openingsToHome,doorsToHome,filterDoorsBy
 import {roomsFromPolygons} from './home-domain.js';
 import {closeDetectedDoorFloors,selectHouseContours,roomsWithinHouse,mergeRoomFragments,selectSupportedWindows} from './plan-selection.js';
 import {clipBayFloorPolygons} from './bay-window.js';
+import {repairWallGaps,filterFloorBoxes} from './structure-repair.js';
 
 // 上传、模型识别和探针共用同一入口，避免验收时有窗、实际主流程却只取门。
 export function geometryFromSegmentation(result,boxes,options={}){
- const {mask,width,height}=result,minLength=Math.max(18,Math.round(Math.max(width,height)*.03));
- const openings=selectOpenings(boxes,mask,width,height);
- const classified=classifyOpenings(openings,mask,width,height,options.imageGray,options.arcClassifier);
- const doorClass=filterDoorsByMaskClass(classified.doors,mask,width,height);
+ const {width,height}=result,minLength=Math.max(18,Math.round(Math.max(width,height)*.03));
+ const {mask,repairs}=repairWallGaps(result.mask,width,height,options.repairGaps===false?null:options.imageGray,boxes||[]);
+ // Classify openings against measured evidence, never the inferred bridges.
+ const openings=selectOpenings(boxes,result.mask,width,height);
+ const classified=classifyOpenings(openings,result.mask,width,height,options.imageGray,options.arcClassifier,result.windowEvidence||result.mask);
+ const doorClass=filterDoorsByMaskClass(classified.doors,result.mask,width,height);
  const vetoedWindows=doorClass.rejected.filter(b=>b.originalClass==='window');
  const lines=wallLinesFromMask(mask,width,height,{minLenH:minLength,minLenV:minLength,gap:8});
  const blocks=wallBlocksFromMask(mask,width,height),rawContours=wallContoursFromMask(mask,width,height,options);
- const initialRooms=roomsFromMask(mask,width,height),selection=selectHouseContours(rawContours,initialRooms),{contours,frame}=selection;
- // Protect location-classified doors from the older segmentation recovery reclassification.
- const supported=selectSupportedWindows(mask,width,height,[...classified.windows,...vetoedWindows],frame,{blocks,recoverFromSegmentation:openings.windowSource==='yolo'});
- // 框內是「窗」類的候選不是門：分割模型已經判對，是 YOLO 框錯了。
- // 放在封門之前，封的也是篩過的門（否則會把假門的位置也填成地板）。
- const solidDoors=doorClass.doors;
+ const bridges=classified.windows.filter(b=>b.inclined);
+ const initialRooms=roomsFromMask(mask,width,height),selection=selectHouseContours(rawContours,initialRooms,bridges),{contours,frame}=selection;
+ const doorGeometry=options.filterFloorBoxes===false?{doors:doorClass.doors,rejected:[]}:filterFloorBoxes(doorClass.doors,result.mask,width,height);
+ const solidDoors=doorGeometry.doors;
+ const measuredBlocks=repairs.length?wallBlocksFromMask(result.mask,width,height):blocks;
+ const supported=selectSupportedWindows(result.mask,width,height,[...classified.windows,...vetoedWindows],frame,{
+  blocks:measuredBlocks,recoverFromSegmentation:openings.windowSource==='yolo',
+  windowEvidence:result.windowEvidence,accessDoors:solidDoors
+ });
  const closedMask=closeDetectedDoorFloors(mask,width,height,solidDoors),roomCandidates=roomsFromMask(closedMask,width,height);
  const inside=roomsWithinHouse(roomCandidates,frame),merged=mergeRoomFragments(inside,closedMask,width,height),bayFloors=clipBayFloorPolygons(merged.rooms,supported.windows),polygons=bayFloors.polygons;
  return {...openings,doors:solidDoors,windows:supported.windows,windowSource:supported.recovered.length?'yolo+segmentation':openings.windowSource,polygons,lines:{...lines,blocks,contours},frame,segWidth:width,segHeight:height,
-  selection:{openingClassification:classified.checks,contours:{raw:rawContours.length,kept:contours.length,rejected:selection.removed,orthogonalize:options.orthogonalize!==false,postprocessing:rawContours.diagnostics},rooms:{candidates:roomCandidates.length,insideHouse:inside.length,merged:merged.merged,bayFloorChanges:bayFloors.changes},windows:{raw:openings.windows.length,kept:supported.windows.length,checks:supported.checks,rejected:supported.rejected,recovered:supported.recovered,reclassifiedDoors:supported.reclassifiedDoors},maskClassDoors:{raw:classified.doors.length,kept:solidDoors.length,rejected:doorClass.rejected}}};
+  selection:{repairs,rejectedFloorBoxes:doorGeometry.rejected,openingClassification:classified.checks,contours:{raw:rawContours.length,kept:contours.length,rejected:selection.removed,orthogonalize:options.orthogonalize!==false,postprocessing:rawContours.diagnostics},rooms:{candidates:roomCandidates.length,insideHouse:inside.length,merged:merged.merged,bayFloorChanges:bayFloors.changes},windows:{raw:openings.windows.length,kept:supported.windows.length,checks:supported.checks,rejected:supported.rejected,recovered:supported.recovered,reclassifiedDoors:supported.reclassifiedDoors},maskClassDoors:{raw:classified.doors.length,kept:solidDoors.length,rejected:doorClass.rejected}}};
 }
 
 export function homeFromRecognition(result,width,depth,options={}){
@@ -75,6 +81,7 @@ export function scaleDetectedGeometry(home,axis,factor){
  const scaledRectangles=new Set(),scaleRect=f=>{if(!f||scaledRectangles.has(f))return;scaledRectangles.add(f);f[horizontal?'x0':'y0']*=factor;f[horizontal?'x1':'y1']*=factor;};
  for(const list of [home.doors,home.windows])for(const o of list||[]){
   o[coordinate]*=factor;o[size]*=factor;scaleRect(o.wallFootprint);
+  for(const p of o.oblique||[])p[horizontal?0:1]*=factor;
   if(o.bay){scaleRect(o.bay.seatFootprint);for(const p of o.bay.panels){p[coordinate]*=factor;p[size]*=factor;scaleRect(p.wallFootprint);}}
  }
  for(const room of home.rooms||[])for(const p of room.polygon||[])p[horizontal?0:1]*=factor;

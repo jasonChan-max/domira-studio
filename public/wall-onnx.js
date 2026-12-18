@@ -138,7 +138,7 @@ function trimOutsideFloor(mask, width, height) {
  *
  * 保护：wall 占比 < 5% 时整段跳过（R(9) 那种墙只占 3.35% 的图，墙本身不可靠）。
  */
-function filterWindows(mask, width, height) {
+export function filterWindows(mask, width, height) {
   const MIN_WALL_RATIO = .05;
   const PROBE = 15;
   const MIN_LONG = 25;
@@ -316,6 +316,8 @@ export async function segmentWalls(source, options = {}) {
     stats.outside += trimmed;
   }
   let filteredWindows = 0;
+  // Keep unfiltered glass evidence for detector-backed window checks only.
+  const windowEvidence=options.filterWindows===false?null:mask.slice();
   if (options.filterWindows !== false) {
     filteredWindows = filterWindows(mask, source.width, source.height);
     if (filteredWindows) {
@@ -323,7 +325,7 @@ export async function segmentWalls(source, options = {}) {
       stats.floor += filteredWindows;
     }
   }
-  return { mask, width: source.width, height: source.height, stats, calibrated: !!calibration, dropped, trimmed, filteredWindows };
+  return { mask, windowEvidence:filteredWindows?windowEvidence:null, width: source.width, height: source.height, stats, calibrated: !!calibration, dropped, trimmed, filteredWindows };
 }
 
 /** 把 mask 裡的牆（類別 1）抽成水平／垂直線段，供吸附使用。 */

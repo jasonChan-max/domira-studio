@@ -10,6 +10,11 @@ export function contourWallLayers(home){
  if(!source.length)return [];
  const height=home.height,blocks=home.walls?.blocks||[],openings=[],baySeats=[];
  for(const [kind,list] of [['door',home.doors||[]],['window',home.windows||[]]])for(const o of list){
+  if(kind==='window'&&o.oblique){
+   const top=Math.min(2.1,height-.15);
+   openings.push({kind,bottom:Math.min(.85,top-.2),top,polygon:[closed(o.oblique)]});
+   continue;
+  }
   if(kind==='window'&&o.wallFootprint){
    const top=Math.min(2.1,height-.15);
    if(o.bay?.seatFootprint)baySeats.push({polygon:rectangle(o.bay.seatFootprint),top:Math.min(.85,top-.2)});
@@ -49,8 +54,14 @@ export function contourWallLayers(home){
  return layers;
 }
 
+function obliqueGlass([a,b,c,d]){
+ const mid=(p,q)=>[(p[0]+q[0])/2,(p[1]+q[1])/2];
+ const [x,z]=mid(a,d),[x1,z1]=mid(b,c);
+ const scale=.035/Math.hypot(x1-x,z1-z),dx=(z1-z)*scale,dz=(x-x1)*scale;
+ return [closed([[x+dx,z+dz],[x1+dx,z1+dz],[x1-dx,z1-dz],[x-dx,z-dz]])];
+}
 export function buildBayGlassGeometry(window,height){
- const strips=windowPanels(window).map(p=>rectangle(p.horizontal?{x0:p.x-p.w/2,x1:p.x+p.w/2,y0:p.z-.035,y1:p.z+.035}:{x0:p.x-.035,x1:p.x+.035,y0:p.z-p.d/2,y1:p.z+p.d/2}));
+ const strips=windowPanels(window).map(p=>p.oblique?obliqueGlass(p.oblique):rectangle(p.horizontal?{x0:p.x-p.w/2,x1:p.x+p.w/2,y0:p.z-.035,y1:p.z+.035}:{x0:p.x-.035,x1:p.x+.035,y0:p.z-p.d/2,y1:p.z+p.d/2}));
  const polygons=clipping.union(...strips),shapes=polygons.map(([outer,...holes])=>{
   const shape=new THREE.Shape(outer.map(([x,z])=>new THREE.Vector2(x,-z)));
   for(const h of holes)shape.holes.push(new THREE.Path(h.map(([x,z])=>new THREE.Vector2(x,-z))));return shape;

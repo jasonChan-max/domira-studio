@@ -2,7 +2,7 @@ import clipping from './vendor/polygon-clipping.js';
 import {signedArea} from './wall-contours.js';
 import {wallBlocksFromMask} from './wall-onnx.js';
 import {windowsFromMask} from './room-polygon.js';
-import {assessBayWindowSupport} from './bay-window.js';
+import {assessBayWindowSupport,protectBalcony} from './bay-window.js';
 
 // 飘窗约 58cm 的凸出场景中，玻璃在凸出外沿，主墙中线的 2.5 倍墙厚不足以覆盖它。
 // 2026-11-26：R(7) 底部阳台窗实测 ratio 7.14（距离 92.8px / 墙厚 13px），5 倍還是不夠，
@@ -33,16 +33,20 @@ const overlaps=(a,b,pad=0)=>a.x+a.w>b.x-pad&&a.x<b.x+b.w+pad&&a.y+a.h>b.y-pad&&a
 const union=(a,b)=>{const x=Math.min(a.x,b.x),y=Math.min(a.y,b.y);return {x,y,w:Math.max(a.x+a.w,b.x+b.w)-x,h:Math.max(a.y+a.h,b.y+b.h)-y};};
 const roomBounds=r=>({x:r.bbox[0],y:r.bbox[1],w:r.bbox[2]-r.bbox[0],h:r.bbox[3]-r.bbox[1]});
 
-export function selectHouseContours(contours,rooms){
+export function selectHouseContours(contours,rooms,bridges=[]){
  if(!contours.length)return {contours:[],frame:null,removed:[]};
  const bounds=contours.map(contourBounds);
  const seed=[...rooms].sort((a,b)=>(b.pixels||b.area)-(a.pixels||a.area))[0];
  let region=seed?roomBounds(seed):bounds.reduce((a,b)=>a.w*a.h>b.w*b.h?a:b);
- const kept=new Set();let changed=true;
- while(changed){changed=false;bounds.forEach((b,i)=>{if(!kept.has(i)&&overlaps(b,region,2)){kept.add(i);region=union(region,b);changed=true;}});}
+ const kept=new Set(),linked=new Set();let changed=true;
+ while(changed){
+  changed=false;
+  bounds.forEach((b,i)=>{if(!kept.has(i)&&overlaps(b,region,2)){kept.add(i);region=union(region,b);changed=true;}});
+  bridges.forEach(b=>{if(!linked.has(b)&&overlaps(b,region,2)){linked.add(b);region=union(region,b);changed=true;}});
+ }
  const selected=contours.filter((_,i)=>kept.has(i));
  // 外墙厚度也属于房屋范围；仅用地板 bbox 会把贴边的真窗和短墙误判为屋外。
- const frame=selected.length?selected.map(contourBounds).reduce(union):null;
+ const frame=selected.length?selected.map(contourBounds).concat([...linked]).reduce(union):null;
  return {contours:selected,frame,removed:bounds.flatMap((bbox,i)=>kept.has(i)?[]:[{index:i,bbox,reason:'与房屋主体范围分离'}])};
 }
 
@@ -156,7 +160,7 @@ export function assessWindowSupport(mask,width,height,box,frame,{blocks}={}){
  if(!oneSideOutdoor&&contentRatio<MIN_WINDOW_CONTENT_RATIO)return {...diagnostic,valid:false,reason:'框內幾乎沒有窗像素（疑似尺寸標註或空白框）'};
  // 46.03 的短真窗原框长宽比可小于 2；细长约束用于新增的远墙路径，近墙仍需原来的墙端和屋外证据。
  if(far&&aspectRatio<MIN_BAY_WINDOW_ASPECT)return {...diagnostic,valid:false,reason:'远墙候选长宽比小于 2，疑似方形大假框'};
- if(!diagnostic.withinWallDistance)return {...diagnostic,valid:false,reason:'窗到墙中线距离超过墙厚的 5 倍'};
+ if(!diagnostic.withinWallDistance)return {...diagnostic,valid:false,reason:'窗到墙中线距离超过墙厚的 '+MAX_WINDOW_WALL_RATIO+' 倍'};
  if(aspectRatio>=MIN_BAY_WINDOW_ASPECT&&(far||Math.min(box.w,box.h)>nearestWall.thickness*2)){
   const bay=assessBayWindowSupport(mask,width,height,box,nearestWall);
   if(bay)return {...diagnostic,...bay};
@@ -201,18 +205,28 @@ export function assessWindowSupport(mask,width,height,box,frame,{blocks}={}){
 
 const openingOverlap=(a,b)=>Math.max(0,Math.min(a.x+a.w,b.x+b.w)-Math.max(a.x,b.x))*Math.max(0,Math.min(a.y+a.h,b.y+b.h)-Math.max(a.y,b.y))/Math.min(a.w*a.h,b.w*b.h);
 function withWallSupport(box,check){
- const f=check.bay?check.footprint:null;
+ const f=check.bay||check.balcony?check.footprint:null;
  return f?{...box,sourceBox:{...box},x:f.x0,y:f.y0,w:f.x1-f.x0,h:f.y1-f.y0,cx:(f.x0+f.x1)/2,cy:(f.y0+f.y1)/2,horizontal:box.horizontal??(box.w>=box.h),wallSupport:check}:{...box,wallSupport:check};
 }
-export function selectSupportedWindows(mask,width,height,windows,frame,{blocks,recoverFromSegmentation=false,doors=[]}={}){
+export function selectSupportedWindows(mask,width,height,windows,frame,{blocks,recoverFromSegmentation=false,doors=[],windowEvidence,accessDoors=[]}={}){
  const kept=[],rejected=[],checks=[],recovered=[],reclassifiedDoors=[];blocks??=wallBlocksFromMask(mask,width,height);
  for(const [index,box] of windows.entries()){
-  const check=assessWindowSupport(mask,width,height,box,frame,{blocks});checks.push({index,box,...check});
+  let check=box.inclined||assessWindowSupport(mask,width,height,box,frame,{blocks});
+  if(!check.valid&&check.nearestWall&&!check.withinWallDistance&&check.contentRatio>.5&&check.aspectRatio>=MIN_BAY_WINDOW_ASPECT){
+   const projected=assessBayWindowSupport(mask,width,height,box,check.nearestWall);
+   if(projected&&protectBalcony(projected,accessDoors).balcony)check={...check,...projected,reason:undefined};
+  }
+  if(!check.valid&&windowEvidence&&box.originalClass==='window'){
+   const retry=assessWindowSupport(windowEvidence,width,height,box,frame,{blocks});
+   if(retry.valid&&retry.bay)check=retry;
+  }
+  check=protectBalcony(check,accessDoors);
+  checks.push({index,box,...check});
   if(check.valid)kept.push(withWallSupport(box,check));else rejected.push({index,box,...check});
  }
  if(recoverFromSegmentation)for(const box of windowsFromMask(mask,width,height)){
-  if(kept.some(w=>openingOverlap(w,box)>.5))continue;
-  const check=assessWindowSupport(mask,width,height,box,frame,{blocks});
+  if(kept.some(w=>openingOverlap(w,box)>.5)||accessDoors.some(d=>d.arc?.found&&d.originalClass==='door'&&openingOverlap(d,box)>.65))continue;
+  const check=protectBalcony(assessWindowSupport(mask,width,height,box,frame,{blocks}),accessDoors);
   if(!check.valid||box.area/(box.w*box.h)<.6&&!check.bay)continue;
   // 检测器把真窗叫成门时，必须同时有分割窗类和外墙证据；不能单凭低置信度就改分类。
   // U 形框包含窗台和内缘，不能仅因 bbox 重叠就删除仍待人工确认的门候选。
