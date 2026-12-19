@@ -1,4 +1,5 @@
 import clipping from './vendor/polygon-clipping.js';
+import {solidThroughOpening,glazedStrip} from './scan-openings.js';
 import {signedArea} from './wall-contours.js';
 import {wallBlocksFromMask} from './wall-onnx.js';
 import {windowsFromMask} from './room-polygon.js';
@@ -102,7 +103,15 @@ export function closeDetectedDoorFloors(mask,width,height,doors){
  const closed=new Uint8Array(mask);
  for(const b of doors){
   if(![b.x,b.y,b.w,b.h].every(Number.isFinite)||b.w<=0||b.h<=0)continue;
-  for(let y=Math.max(0,Math.floor(b.y));y<Math.min(height,Math.ceil(b.y+b.h));y++)for(let x=Math.max(0,Math.floor(b.x));x<Math.min(width,Math.ceil(b.x+b.w));x++)if(closed[y*width+x]===0)closed[y*width+x]=2;
+  for(let y=Math.max(0,Math.floor(b.y));y<Math.min(height,Math.ceil(b.y+b.h));y++)for(let x=Math.max(0,Math.floor(b.x));x<Math.min(width,Math.ceil(b.x+b.w));x++){
+   if(closed[y*width+x]!==0)continue;
+   const strip=b.wallSupport?.oblique;
+   if(strip&&!strip.every(([a,c],i)=>{
+    const [u,v]=strip[(i+1)%4];
+    return (u-a)*(y+.5-c)-(v-c)*(x+.5-a)>=0;
+   }))continue;
+   closed[y*width+x]=2;
+  }
  }
  // 封门只用于房间连通分析；原始 wall/window 像素不变，不能把探针和渲染的数据也改掉。
  return closed;
@@ -208,7 +217,7 @@ function withWallSupport(box,check){
  const f=check.bay||check.balcony?check.footprint:null;
  return f?{...box,sourceBox:{...box},x:f.x0,y:f.y0,w:f.x1-f.x0,h:f.y1-f.y0,cx:(f.x0+f.x1)/2,cy:(f.y0+f.y1)/2,horizontal:box.horizontal??(box.w>=box.h),wallSupport:check}:{...box,wallSupport:check};
 }
-export function selectSupportedWindows(mask,width,height,windows,frame,{blocks,recoverFromSegmentation=false,doors=[],windowEvidence,accessDoors=[]}={}){
+export function selectSupportedWindows(mask,width,height,windows,frame,{blocks,recoverFromSegmentation=false,doors=[],windowEvidence,accessDoors=[],imageGray}={}){
  const kept=[],rejected=[],checks=[],recovered=[],reclassifiedDoors=[];blocks??=wallBlocksFromMask(mask,width,height);
  for(const [index,box] of windows.entries()){
   let check=box.inclined||assessWindowSupport(mask,width,height,box,frame,{blocks});
@@ -220,13 +229,33 @@ export function selectSupportedWindows(mask,width,height,windows,frame,{blocks,r
    const retry=assessWindowSupport(windowEvidence,width,height,box,frame,{blocks});
    if(retry.valid&&retry.bay)check=retry;
   }
+  if(!check.valid&&windowEvidence&&box.originalClass==='window'&&box.score>=.45&&check.aspectRatio>=MIN_BAY_WINDOW_ASPECT){
+   // The nearest parallel wall can be across the room if the entire facade
+   // is glazed. Probe both edges, requiring two returns and repeated depth.
+   const h=box.w>=box.h,start=h?box.y:box.x,t=h?box.h:box.w;
+   const thickness=Math.min(t/2,Math.max(width,height)*.02);
+   for(const centerLine of [start,start+t]){
+    const bay=assessBayWindowSupport(windowEvidence,width,height,box,{thickness,centerLine});
+    if(bay&&bay.bay.projection>=t*.6){check={...check,...bay,reason:undefined};break;}
+   }
+  }
+  if(!check.valid&&box.originalClass==='window'&&box.score>=.35){
+   const pane=glazedStrip(box,mask,imageGray,width,height);
+   if(pane&&!accessDoors.some(d=>openingOverlap(d,pane)>.5)){
+    kept.push(pane);checks.push({index,box,...pane.wallSupport});continue;
+   }
+  }
   check=protectBalcony(check,accessDoors);
+  if(check.valid&&solidThroughOpening({...box,wallSupport:check},windowEvidence,imageGray,width,height))check={...check,valid:false,reason:'原圖及分割均為連續實牆'};
   checks.push({index,box,...check});
   if(check.valid)kept.push(withWallSupport(box,check));else rejected.push({index,box,...check});
  }
  if(recoverFromSegmentation)for(const box of windowsFromMask(mask,width,height)){
   if(kept.some(w=>openingOverlap(w,box)>.5)||accessDoors.some(d=>d.arc?.found&&d.originalClass==='door'&&openingOverlap(d,box)>.65))continue;
   const check=protectBalcony(assessWindowSupport(mask,width,height,box,frame,{blocks}),accessDoors);
+  if(solidThroughOpening({...box,wallSupport:check},windowEvidence,imageGray,width,height)){
+   rejected.push({box,...check,valid:false,reason:'原圖及分割均為連續實牆'});continue;
+  }
   if(!check.valid||box.area/(box.w*box.h)<.6&&!check.bay)continue;
   // 检测器把真窗叫成门时，必须同时有分割窗类和外墙证据；不能单凭低置信度就改分类。
   // U 形框包含窗台和内缘，不能仅因 bbox 重叠就删除仍待人工确认的门候选。

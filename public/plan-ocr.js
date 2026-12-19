@@ -161,7 +161,11 @@ export function estimateScale({ totalPixelArea, frameSpanPx = 0, areas = [], doo
   // ② 門洞寬度：住宅門淨寬常見 0.8–0.9 m，取所有「細長門」長邊的中位數當一扇門。
   // 只認長邊 ≥ 短邊 2.2 倍的連通域：CubiCasa5K 把開合弧線也標成門，那些是方塊，
   // 混進來會把中位數帶歪（2026-11-11 實測 7 個門裡有 2 個是 28×27、27×22 的方塊）。
-  const doorSpans = doors
+  // An opening with a verified swing is better scale evidence than an
+  // entire sliding partition. This never filters doors from the model.
+  const regular=doors.filter(d=>d.originalClass==='door'&&d.score>=.4&&!d.wallSupport?.oblique&&
+    Math.max(d.w,d.h)>=2.2*Math.min(d.w,d.h)&&Math.max(d.w,d.h)<=7*Math.min(d.w,d.h));
+  const doorSpans = (regular.length>=2?regular:doors)
     .filter((d) => d && Number.isFinite(d.w) && Number.isFinite(d.h) && d.w > 0 && d.h > 0)
     .filter((d) => Math.max(d.w, d.h) >= 2.2 * Math.min(d.w, d.h))
     .map((d) => Math.max(d.w, d.h))
@@ -177,7 +181,7 @@ export function estimateScale({ totalPixelArea, frameSpanPx = 0, areas = [], doo
       candidates.push({
         metersPerPixel: mpp,
         source: 'door-width',
-        detail: `以門洞 ${median}px ≈ 0.85 m 反推（${doorSpans.length} 個細長門）`,
+        detail: `以門洞 ${Number(median.toFixed(1))}px ≈ 0.85 m 反推（${doorSpans.length} 個細長門）`,
       });
     }
   }

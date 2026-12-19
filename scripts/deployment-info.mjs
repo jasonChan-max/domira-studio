@@ -13,6 +13,8 @@ export function assetHashes(assets){return Object.fromEntries(Object.entries(ass
 export async function writeAssetDeploymentInfo(directory,info){
  const assets={};
  async function walk(current,prefix=''){for(const entry of await readdir(current,{withFileTypes:true})){const relative=prefix+entry.name;if(entry.isDirectory())await walk(new URL(entry.name+'/',current),relative+'/');else if(relative!=='deployment-info.json')assets['/'+relative]=await readFile(new URL(entry.name,current));}}
- await walk(directory);const manifest={...info,assets:assetHashes(assets)};
+ await walk(directory);
+ delete assets['/_headers']; // Wrangler consumes this configuration at deploy time.
+ const manifest={...info,assets:assetHashes(assets)};
  await writeFile(new URL('deployment-info.json',directory),JSON.stringify(manifest,null,2)+'\n');return manifest;
 }

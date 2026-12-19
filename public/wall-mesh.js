@@ -5,14 +5,40 @@ import {windowPanels} from './bay-window.js';
 
 const closed=ring=>ring.length&&ring[0][0]===ring.at(-1)[0]&&ring[0][1]===ring.at(-1)[1]?ring:[...ring,ring[0]];
 const rectangle=b=>[[[b.x0,b.y0],[b.x1,b.y0],[b.x1,b.y1],[b.x0,b.y1],[b.x0,b.y0]]];
+// Quantise before boolean operations, especially where sloped returns and
+// the front pane meet. Keep the mesh and the scan accurate to a millimetre.
+const metricRing=ring=>closed(ring.map(p=>p.map(n=>Math.round(n*1000)/1000)));
+// Leave a small clearance through the wall, never along the span. Only
+// the cutter grows. The lintel and sill keep the measured footprint.
+function throughStrip(ring){
+ const [a,,,d]=ring;
+ const length=Math.hypot(a[0]-d[0],a[1]-d[1]);
+ if(!length)return {};
+ const cut=ring.map(([x,y],i)=>{
+  const k=(i<2?.02:-.02)/length;
+  return [x+k*(a[0]-d[0]),y+k*(a[1]-d[1])];
+ });
+ return {cutPolygon:[metricRing(cut)]};
+}
+function doorCut(o,b){
+ const x=o.horizontal?0:.02,y=o.horizontal?.02:0;
+ return rectangle({x0:Math.min(b.x0,o.x-o.w/2)-x,x1:Math.max(b.x1,o.x+o.w/2)+x,
+  y0:Math.min(b.y0,o.z-o.d/2)-y,y1:Math.max(b.y1,o.z+o.d/2)+y});
+}
 export function contourWallLayers(home){
  const source=(home.walls?.contours||[]).map(s=>[closed(s.outer),...(s.holes||[]).map(closed)]);
  if(!source.length)return [];
  const height=home.height,blocks=home.walls?.blocks||[],openings=[],baySeats=[];
  for(const [kind,list] of [['door',home.doors||[]],['window',home.windows||[]]])for(const o of list){
-  if(kind==='window'&&o.oblique){
+  if(o.bay?.seat||o.curve){
+   const top=Math.min(2.1,height-.15),bottom=Math.min(.85,top-.2);
+   if(o.bay?.seat)baySeats.push({polygon:[metricRing(o.bay.seat)],top:bottom});
+   for(const panel of windowPanels(o))openings.push({kind,bottom,top,polygon:[metricRing(panel.oblique)],...throughStrip(panel.oblique)});
+   continue;
+  }
+  if(o.oblique){
    const top=Math.min(2.1,height-.15);
-   openings.push({kind,bottom:Math.min(.85,top-.2),top,polygon:[closed(o.oblique)]});
+   openings.push({kind,bottom:kind==='door'?0:Math.min(.85,top-.2),top,polygon:[metricRing(o.oblique)],...throughStrip(o.oblique)});
    continue;
   }
   if(kind==='window'&&o.wallFootprint){
@@ -34,16 +60,26 @@ export function contourWallLayers(home){
    const match=openingsOnBlock(block,kind==='door'?[o]:[],kind==='window'?[o]:[],height)[0];
    return match?[{block,match,overlap:match.to-match.from}]:[];
   }).sort((a,b)=>b.overlap-a.overlap);
-  if(!supports.length)continue;
+  if(!supports.length||kind==='door'&&supports[0].overlap<.25*(o.horizontal?o.w:o.d)){
+   // A door can replace the entire wall band in the segmentation. The
+   // contour then stops at each jamb and there is no overlapping block.
+   if(kind==='door'&&Math.max(o.w,o.d)>=2*Math.min(o.w,o.d)){
+    const body={x0:o.x-o.w/2,x1:o.x+o.w/2,y0:o.z-o.d/2,y1:o.z+o.d/2};
+    openings.push({kind,bottom:0,top:Math.min(2.1,height-.15),polygon:rectangle(body),cutPolygon:doorCut(o,body)});
+   }
+   continue;
+  }
   const {block,match}=supports[0],b=o.horizontal?{x0:o.x-o.w/2,x1:o.x+o.w/2,y0:block.y0,y1:block.y1}:{x0:block.x0,x1:block.x1,y0:o.z-o.d/2,y1:o.z+o.d/2};
-  openings.push({...match,polygon:rectangle(b)});
+  openings.push({...match,polygon:rectangle(b),cutPolygon:kind==='door'?doorCut(o,b):undefined});
  }
  // 门窗原本可把 wall 类切成两块；补回洞口的平面范围后再按高度切除，过梁才会连续。
- const envelope=openings.length?clipping.union(source,...openings.map(o=>o.polygon)):source;
+
  const heights=[...new Set([0,height,...openings.flatMap(o=>[o.bottom,o.top])])].sort((a,b)=>a-b),layers=[];
  for(let i=1;i<heights.length;i++){
   const bottom=heights[i-1],top=heights[i];if(top-bottom<1e-6)continue;
   const mid=(bottom+top)/2,cuts=openings.filter(o=>mid>o.bottom&&mid<o.top).map(o=>o.cutPolygon||o.polygon);
+  const filled=openings.filter(o=>mid<=o.bottom||mid>=o.top).map(o=>o.polygon);
+  const envelope=filled.length?clipping.union(source,...filled):source;
   let polygons=cuts.length?clipping.difference(envelope,...cuts):envelope;
   const seats=baySeats.filter(seat=>mid<seat.top).map(seat=>seat.polygon);
   if(seats.length)polygons=clipping.union(polygons,...seats);
@@ -58,7 +94,7 @@ function obliqueGlass([a,b,c,d]){
  const mid=(p,q)=>[(p[0]+q[0])/2,(p[1]+q[1])/2];
  const [x,z]=mid(a,d),[x1,z1]=mid(b,c);
  const scale=.035/Math.hypot(x1-x,z1-z),dx=(z1-z)*scale,dz=(x-x1)*scale;
- return [closed([[x+dx,z+dz],[x1+dx,z1+dz],[x1-dx,z1-dz],[x-dx,z-dz]])];
+ return [metricRing([[x+dx,z+dz],[x1+dx,z1+dz],[x1-dx,z1-dz],[x-dx,z-dz]])];
 }
 export function buildBayGlassGeometry(window,height){
  const strips=windowPanels(window).map(p=>p.oblique?obliqueGlass(p.oblique):rectangle(p.horizontal?{x0:p.x-p.w/2,x1:p.x+p.w/2,y0:p.z-.035,y1:p.z+.035}:{x0:p.x-.035,x1:p.x+.035,y0:p.z-p.d/2,y1:p.z+p.d/2}));

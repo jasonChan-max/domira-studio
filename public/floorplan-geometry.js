@@ -1,10 +1,15 @@
 import {wallLinesFromMask,wallBlocksFromMask} from './wall-onnx.js';
 import {roomsFromMask} from './room-polygon.js';
-import {wallContoursFromMask} from './wall-contours.js';
+import {wallContoursFromMask,smoothDiagonalRing} from './wall-contours.js';
 import {selectOpenings,classifyOpenings,openingsToHome,doorsToHome,filterDoorsByMaskClass} from './opening-detection.js';
 import {roomsFromPolygons} from './home-domain.js';
 import {closeDetectedDoorFloors,selectHouseContours,roomsWithinHouse,mergeRoomFragments,selectSupportedWindows} from './plan-selection.js';
 import {clipBayFloorPolygons} from './bay-window.js';
+import {projectedWindows} from './projected-window.js';
+import {glazedStrip} from './scan-openings.js';
+import {resolveOpeningConflicts} from './opening-conflicts.js';
+import {inclinedBays,paneBesideBay} from './inclined-bay.js';
+import {obliqueDoor} from './oblique-window.js';
 import {repairWallGaps,filterFloorBoxes} from './structure-repair.js';
 
 // 上传、模型识别和探针共用同一入口，避免验收时有窗、实际主流程却只取门。
@@ -17,20 +22,93 @@ export function geometryFromSegmentation(result,boxes,options={}){
  const doorClass=filterDoorsByMaskClass(classified.doors,result.mask,width,height);
  const vetoedWindows=doorClass.rejected.filter(b=>b.originalClass==='window');
  const lines=wallLinesFromMask(mask,width,height,{minLenH:minLength,minLenV:minLength,gap:8});
- const blocks=wallBlocksFromMask(mask,width,height),rawContours=wallContoursFromMask(mask,width,height,options);
+ const diagonal=classified.windows.filter(b=>b.inclined).length>=2;
+ const blocks=wallBlocksFromMask(mask,width,height),rawContours=wallContoursFromMask(mask,width,height,{...options,diagonal});
  const bridges=classified.windows.filter(b=>b.inclined);
  const initialRooms=roomsFromMask(mask,width,height),selection=selectHouseContours(rawContours,initialRooms,bridges),{contours,frame}=selection;
  const doorGeometry=options.filterFloorBoxes===false?{doors:doorClass.doors,rejected:[]}:filterFloorBoxes(doorClass.doors,result.mask,width,height);
- const solidDoors=doorGeometry.doors;
+ const oriented=doorGeometry.doors.map(b=>{
+  const strip=obliqueDoor(result.mask,width,height,b);
+  return strip?{...b,wallSupport:{oblique:strip}}:b;
+ });
+ let solidDoors=oriented.filter(b=>{
+  if(b.wallSupport?.oblique||b.originalClass!=='window'||Math.min(b.w,b.h)<Math.max(b.w,b.h)*.45)return true;
+  const duplicate=oriented.some(d=>d.wallSupport?.oblique&&d.cx>b.x&&d.cx<b.x+b.w&&d.cy>b.y&&d.cy<b.y+b.h);
+  if(duplicate)doorGeometry.rejected.push({...b,reason:'大框包含已定位的斜向開口'});
+  return !duplicate;
+ });
  const measuredBlocks=repairs.length?wallBlocksFromMask(result.mask,width,height):blocks;
  const supported=selectSupportedWindows(result.mask,width,height,[...classified.windows,...vetoedWindows],frame,{
   blocks:measuredBlocks,recoverFromSegmentation:openings.windowSource==='yolo',
-  windowEvidence:result.windowEvidence,accessDoors:solidDoors
+  windowEvidence:result.windowEvidence,accessDoors:solidDoors,imageGray:options.imageGray
  });
- const closedMask=closeDetectedDoorFloors(mask,width,height,solidDoors),roomCandidates=roomsFromMask(closedMask,width,height);
+ // Keep exterior entries unless both the scan and the second classifier
+ // contradict a swing. Don't let a recovered window also get a door leaf.
+ const panes=[];
+ for(const b of solidDoors){
+  if(b.classification!=='exterior-opening'||!(b.arc?.modelScore<.15)||
+     (b.originalClass!=='window'&&b.score>=.35))continue;
+  const pane=glazedStrip(b,result.mask,options.imageGray,width,height);
+  if(pane)panes.push(pane);
+ }
+ const overlapsPane=(a,b)=>Math.abs(a.cx-b.cx)<.5*Math.max(a.w,b.w)&&Math.abs(a.cy-b.cy)<.5*Math.max(a.h,b.h);
+ for(const pane of panes){
+  const conflicts=solidDoors.filter(b=>overlapsPane(b,pane));
+  if(conflicts.some(b=>b.originalClass==='door'&&b.score>=.35))continue;
+  supported.reclassifiedDoors.push(...conflicts);
+  solidDoors=solidDoors.filter(b=>!conflicts.includes(b));
+  supported.windows=supported.windows.filter(b=>b.wallSupport?.bay||!overlapsPane(b,pane));
+  supported.windows.push(pane);
+ }
+ const bays=diagonal&&frame?inclinedBays(result.windowEvidence||result.mask,width,height,boxes||[],supported.windows,solidDoors,rawContours.diagnostics.medianThickness):[];
+ for(const bay of bays){
+  supported.windows.push(bay.box);
+  supported.reclassifiedDoors.push(...solidDoors.filter(bay.contains));
+  solidDoors=solidDoors.filter(d=>!bay.contains(d));
+  for(const [x,y] of bay.box.wallSupport.bay.seat){
+   const right=Math.max(frame.x+frame.w,x),bottom=Math.max(frame.y+frame.h,y);
+   frame.x=Math.min(frame.x,x);frame.y=Math.min(frame.y,y);
+   frame.w=right-frame.x;frame.h=bottom-frame.y;
+  }
+ }
+ if(bays.length){
+  supported.rejected=supported.rejected.filter(check=>{
+   const pane=paneBesideBay(result.windowEvidence||result.mask,width,height,check.box,bays);
+   if(!pane||supported.windows.some(w=>!w.wallSupport?.bay&&overlapsPane(w,pane)))return true;
+   supported.windows.push(pane);return false;
+  });
+ }
+ if(frame&&!diagonal&&result.windowEvidence){
+  const projections=projectedWindows(result.windowEvidence,width,height,blocks,rawContours.diagnostics.medianThickness,options.imageGray,supported.windows);
+  for(const p of projections){
+   if(solidDoors.some(d=>overlapsPane(d,p))||supported.windows.some(b=>b.wallSupport?.bay&&overlapsPane(b,p)))continue;
+   supported.windows=supported.windows.filter(w=>!overlapsPane(w,p));
+   supported.windows.push(p);
+   for(const {x0,x1,y0,y1} of p.wallSupport.sides){
+    contours.push({outer:[[x0,y0],[x1,y0],[x1,y1],[x0,y1]],holes:[]});
+    const right=Math.max(frame.x+frame.w,x1),bottom=Math.max(frame.y+frame.h,y1);
+    frame.x=Math.min(frame.x,x0);frame.y=Math.min(frame.y,y0);
+    frame.w=right-frame.x;frame.h=bottom-frame.y;
+   }
+  }
+ }
+ solidDoors=resolveOpeningConflicts(solidDoors,supported,options.imageGray,doorGeometry.rejected);
+ const barriers=[...solidDoors,...supported.windows.filter(w=>w.source==='scan')];
+ const closedMask=closeDetectedDoorFloors(mask,width,height,barriers),roomCandidates=roomsFromMask(closedMask,width,height);
  const inside=roomsWithinHouse(roomCandidates,frame),merged=mergeRoomFragments(inside,closedMask,width,height),bayFloors=clipBayFloorPolygons(merged.rooms,supported.windows),polygons=bayFloors.polygons;
+ // A long narrow strip between the facade and the dimension line can
+ // survive as floor. Reject only fragments thinner on average than a wall
+ // and with an elongated, mostly empty bounding box.
+ const excludedStrips=[];
+ for(let i=polygons.length-1;i>=0&&polygons.length>1;i--){
+  const p=polygons[i],[x,y,r,b]=p.bbox,w=r-x,h=b-y,span=Math.max(w,h);
+  if(span>6*Math.min(w,h)&&p.area<w*h*.6&&p.pixels/span<rawContours.diagnostics.medianThickness){
+   excludedStrips.push(p.bbox);polygons.splice(i,1);
+  }
+ }
+ if(diagonal)for(const p of polygons)p.polygon=smoothDiagonalRing(p.polygon,rawContours.diagnostics.medianThickness);
  return {...openings,doors:solidDoors,windows:supported.windows,windowSource:supported.recovered.length?'yolo+segmentation':openings.windowSource,polygons,lines:{...lines,blocks,contours},frame,segWidth:width,segHeight:height,
-  selection:{repairs,rejectedFloorBoxes:doorGeometry.rejected,openingClassification:classified.checks,contours:{raw:rawContours.length,kept:contours.length,rejected:selection.removed,orthogonalize:options.orthogonalize!==false,postprocessing:rawContours.diagnostics},rooms:{candidates:roomCandidates.length,insideHouse:inside.length,merged:merged.merged,bayFloorChanges:bayFloors.changes},windows:{raw:openings.windows.length,kept:supported.windows.length,checks:supported.checks,rejected:supported.rejected,recovered:supported.recovered,reclassifiedDoors:supported.reclassifiedDoors},maskClassDoors:{raw:classified.doors.length,kept:solidDoors.length,rejected:doorClass.rejected}}};
+  selection:{repairs,rejectedFloorBoxes:doorGeometry.rejected,openingClassification:classified.checks,contours:{raw:rawContours.length,kept:contours.length,rejected:selection.removed,orthogonalize:options.orthogonalize!==false,postprocessing:rawContours.diagnostics},rooms:{excludedStrips,candidates:roomCandidates.length,insideHouse:inside.length,merged:merged.merged,bayFloorChanges:bayFloors.changes},windows:{raw:openings.windows.length,kept:supported.windows.length,checks:supported.checks,rejected:supported.rejected,recovered:supported.recovered,reclassifiedDoors:supported.reclassifiedDoors},maskClassDoors:{raw:classified.doors.length,kept:solidDoors.length,rejected:doorClass.rejected}}};
 }
 
 export function homeFromRecognition(result,width,depth,options={}){
@@ -64,6 +142,33 @@ export function homeFromRecognition(result,width,depth,options={}){
  return home;
 }
 
+// Match in scan coordinates. Only carry labels across, never AI rectangles,
+// invented openings or reported areas into the measured mesh.
+export function labelRecognizedRooms(home,result,labels){
+ const {frame,segWidth,segHeight}=result,pairs=[];
+ for(const room of home.rooms){
+  const x=frame.x+frame.w*((room.x+Math.min(...room.polygon.map(p=>p[0])))/home.width+.5);
+  const y=frame.y+frame.h*((room.z+Math.min(...room.polygon.map(p=>p[1])))/home.depth+.5);
+  const w=frame.w*room.width/home.width,h=frame.h*room.depth/home.depth;
+  for(const label of labels||[]){
+   const rect=label.rect;
+   if(!rect||!label.name)continue;
+   const a=rect.x*segWidth/1000,b=rect.y*segHeight/1000,u=rect.w*segWidth/1000,v=rect.h*segHeight/1000;
+   const area=Math.max(0,Math.min(x+w,a+u)-Math.max(x,a))*Math.max(0,Math.min(y+h,b+v)-Math.max(y,b));
+   const score=area/(w*h+u*v-area);
+   if(score>=.5)pairs.push({room,label,score});
+  }
+ }
+ const used=new Set();
+ for(const {room,label} of pairs.sort((a,b)=>b.score-a.score)){
+  if(used.has(room)||used.has(label))continue;
+  used.add(room);used.add(label);
+  room.name=String(label.name).slice(0,40);
+  if(label.kind)room.kind=label.kind;
+  room.purpose=['bedroom','dining','work'].includes(room.kind)?room.kind:'living';
+ }
+}
+
 export function attachDetectedOpenings(home,result){
  if(!result?.frame)return home;
  const selected=doorsToHome(result.doors,result.frame,home.width,home.depth);
@@ -82,7 +187,10 @@ export function scaleDetectedGeometry(home,axis,factor){
  for(const list of [home.doors,home.windows])for(const o of list||[]){
   o[coordinate]*=factor;o[size]*=factor;scaleRect(o.wallFootprint);
   for(const p of o.oblique||[])p[horizontal?0:1]*=factor;
-  if(o.bay){scaleRect(o.bay.seatFootprint);for(const p of o.bay.panels){p[coordinate]*=factor;p[size]*=factor;scaleRect(p.wallFootprint);}}
+  for(const panel of o.curve||[])for(const p of panel.oblique)p[horizontal?0:1]*=factor;
+  if(o.bay?.seat){
+   for(const ring of [o.bay.seat,...o.bay.panels.map(p=>p.oblique)])for(const p of ring)p[horizontal?0:1]*=factor;
+  }else if(o.bay){scaleRect(o.bay.seatFootprint);for(const p of o.bay.panels){p[coordinate]*=factor;p[size]*=factor;scaleRect(p.wallFootprint);}}
  }
  for(const room of home.rooms||[])for(const p of room.polygon||[])p[horizontal?0:1]*=factor;
  for(const wall of home.walls?.h||[]){if(horizontal){wall.x0*=factor;wall.x1*=factor;}else{wall.z*=factor;if(Number.isFinite(wall.thickness))wall.thickness*=factor;}}

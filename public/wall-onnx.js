@@ -1,3 +1,4 @@
+import {loadOrt} from './plan-runtime.js';
 // 用訓練好的 UNet 在瀏覽器裡直接辨識牆線（ONNX + WebAssembly）。
 //
 // 為什麼要多一個模型：`wall-detect.js` 那套是「閾值＋厚度＋長度」的傳統 CV，
@@ -11,9 +12,7 @@ const CLASSES = ['floor', 'wall', 'door', 'window', 'outside'];
 const MEAN = [0.485, 0.456, 0.406];
 const STD = [0.229, 0.224, 0.225];
 
-const ORT_CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.min.js';
 
-let ortPromise = null;
 let sessionPromise = null;
 let calibrationPromise;
 
@@ -190,27 +189,13 @@ export function filterWindows(mask, width, height) {
   return removed;
 }
 
-function loadOrt() {
-  if (!ortPromise) {
-    ortPromise = new Promise((resolve, reject) => {
-      if (window.ort) { resolve(window.ort); return; }
-      const s = document.createElement('script');
-      s.src = ORT_CDN;
-      s.async = true;
-      s.onload = () => window.ort ? resolve(window.ort) : reject(new Error('onnxruntime 載入後仍未定義'));
-      s.onerror = () => reject(new Error('onnxruntime 載入失敗（CDN 不可達）'));
-      document.head.appendChild(s);
-    });
-  }
-  return ortPromise;
-}
+
 
 /** 載入模型（只做一次，之後共用）。onProgress 可拿到下載位元組數。 */
 export async function loadWallModel(url, onProgress) {
   if (sessionPromise) return sessionPromise;
   sessionPromise = (async () => {
     const ort = await loadOrt();
-    ort.env.wasm.proxy = typeof Worker !== 'undefined';
     let modelData = url;
     // 有 onProgress 就先自己抓，才能回報進度（InferenceSession.create 吃 URL 時無法回報）
     if (typeof onProgress === 'function') {
@@ -325,7 +310,7 @@ export async function segmentWalls(source, options = {}) {
       stats.floor += filteredWindows;
     }
   }
-  return { mask, windowEvidence:filteredWindows?windowEvidence:null, width: source.width, height: source.height, stats, calibrated: !!calibration, dropped, trimmed, filteredWindows };
+  return { mask, windowEvidence:filteredWindows?windowEvidence:mask, width: source.width, height: source.height, stats, calibrated: !!calibration, dropped, trimmed, filteredWindows };
 }
 
 /** 把 mask 裡的牆（類別 1）抽成水平／垂直線段，供吸附使用。 */

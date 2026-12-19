@@ -4,15 +4,18 @@ import {box} from './furniture.js';
 import {planWalls,HOME_COLORS} from './home-domain.js';
 import {cutWallBlock} from './wall-openings.js';
 import {buildContourWallMeshes,buildBayGlassGeometry} from './wall-mesh.js';
-export function buildHomeGeometry(home,overview=true){const group=new THREE.Group();const slab=box(group,home.width,.06,home.depth,'#ece9e1',0,-.07,0);slab.userData.slab=true;for(const r of home.rooms){
+export function buildHomeGeometry(home,overview=true){const group=new THREE.Group();
+ const shaped=home.rooms.length&&home.rooms.every(r=>r.polygon?.length>=3);
+ if(!shaped){const slab=box(group,home.width,.06,home.depth,'#ece9e1',0,-.07,0);slab.userData.slab=true;}
+ for(const r of home.rooms){
   const color=CARE_FLOORING[r.flooring]?.color||HOME_COLORS[r.kind]||'#b4baa9';
   if(Array.isArray(r.polygon)&&r.polygon.length>=3){
    // 多邊形房間（梯形陽台、L 形客廳）：用 ShapeGeometry 畫出真實輪廓，而不是外接矩形。
    // polygon 的點是相對房間中心的公尺座標，ShapeGeometry 在 XY 平面，rotateX(-90°) 後對應 XZ。
    const shape=new THREE.Shape(r.polygon.map(pt=>new THREE.Vector2(pt[0],-pt[1])));
-   const geo=new THREE.ShapeGeometry(shape);geo.rotateX(-Math.PI/2);
+   const geo=new THREE.ExtrudeGeometry(shape,{depth:.06,bevelEnabled:false});geo.rotateX(-Math.PI/2);
    const mesh=new THREE.Mesh(geo,new THREE.MeshStandardMaterial({color,roughness:.9,side:THREE.DoubleSide}));
-   mesh.position.set(r.x,-.005,r.z);mesh.userData.roomId=r.id;group.add(mesh);
+   mesh.position.set(r.x,-.065,r.z);mesh.userData.roomId=r.id;group.add(mesh);
    const pts=r.polygon.map(pt=>new THREE.Vector3(r.x+pt[0],.006,r.z+pt[1]));
    const loop=new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(pts),new THREE.LineBasicMaterial({color:'#c2d8c6',transparent:true,opacity:.55}));
    group.add(loop);
@@ -26,13 +29,19 @@ const wallMaterial=new THREE.MeshStandardMaterial({color:'#d8ddd3',roughness:.82
  // 門板：2026-11-18 查出來的「3D 沒門」根因——home.doors 一直有資料（分割或 YOLO 給的），
  // 但 planWalls 只從 room.openings 取門，而 roomsFromPolygons 建的房間 openings 是空的，
  // 所以 3D 那段 kind==='door' 的分支從來沒觸發過，home.doors 只被 2D SVG 用過。
- // 先畫一片木色薄板把門標出來；牆仍然整段畫，門洞沒有真的切開。
- const doorH=2.05;
+ // 門板和洞口共用同一條門帶，包括斜向開口。
+ const doorH=Math.min(2.05,(home.height||2.7)-.15);
  for(const d of (home.doors||[])){
   if(!Number.isFinite(d.x)||!Number.isFinite(d.z))continue;
-  const w=d.horizontal?Math.max(.5,d.w??.9):.07;
-  const dep=d.horizontal?.07:Math.max(.5,d.d??.9);
-  const leaf=box(group,w,doorH,dep,'#b98a5a',d.x,doorH/2,d.z);
+  let x=d.x,z=d.z,w=d.horizontal?d.w:.07,dep=d.horizontal?.07:d.d,angle=0;
+  if(d.oblique){
+   const [a,b,c,e]=d.oblique;
+   const dx=(b[0]+c[0]-a[0]-e[0])/2,dz=(b[1]+c[1]-a[1]-e[1])/2;
+   x=(a[0]+c[0])/2;z=(a[1]+c[1])/2;
+   w=Math.hypot(dx,dz);dep=.07;angle=-Math.atan2(dz,dx);
+  }
+  const leaf=box(group,w??.9,doorH,dep??.9,'#b98a5a',x,doorH/2,z);
+  leaf.rotation.y=angle;
   leaf.castShadow=!overview;
   leaf.userData.door=true;
  }const segment=(s,height,y,material=wallMaterial)=>{const th=Number.isFinite(s.thickness)&&s.thickness>.02?s.thickness:.09;const wall=box(group,s.axis==='x'?s.length:th,height,s.axis==='z'?s.length:th,material,s.x,y,s.z);wall.castShadow=!overview;};const segRange=(s,a,b,height,y,material=wallMaterial)=>{const th=Number.isFinite(s.thickness)&&s.thickness>.02?s.thickness:.09;const len=b-a,mid=(a+b)/2;const wall=box(group,s.axis==='x'?len:th,height,s.axis==='z'?len:th,material,s.axis==='x'?mid:s.x,y,s.axis==='z'?mid:s.z);wall.castShadow=!overview;};
@@ -80,8 +89,8 @@ const wallMaterial=new THREE.MeshStandardMaterial({color:'#d8ddd3',roughness:.82
   const top=Math.min(2.1,home.height-.15),sill=Math.min(.85,top-.2);
   if(top<=sill)continue;
   glassMaterial??=new THREE.MeshPhysicalMaterial({color:'#a5c5cf',transparent:true,opacity:.4,roughness:.15,metalness:.15,side:THREE.DoubleSide});
-  const pane=new THREE.Mesh(w.bay||w.oblique?buildBayGlassGeometry(w,top-sill):new THREE.BoxGeometry(w.horizontal?w.w:.07,top-sill,w.horizontal?.07:w.d),glassMaterial);
-  if(w.bay||w.oblique){pane.position.y=sill;pane.userData.windowKind=w.bay?'bay':'oblique';pane.userData.paneCount=w.bay?.panels.length??1;}else pane.position.set(w.x,(sill+top)/2,w.z);
+  const pane=new THREE.Mesh(w.bay||w.curve||w.oblique?buildBayGlassGeometry(w,top-sill):new THREE.BoxGeometry(w.horizontal?w.w:.07,top-sill,w.horizontal?.07:w.d),glassMaterial);
+  if(w.bay||w.curve||w.oblique){pane.position.y=sill;pane.userData.windowKind=w.bay?'bay':w.curve?'curve':'oblique';pane.userData.paneCount=w.bay?.panels.length??w.curve?.length??1;}else pane.position.set(w.x,(sill+top)/2,w.z);
   pane.userData.window=true;group.add(pane);
  }
  for(const s of sceneWalls){if(s.kind==='door'){const top=Math.min(2.1,s.height-.15);segment(s,s.height-top,(s.height+top)/2);}else if(s.kind==='window'){const top=Math.min(2.1,s.height-.15),sill=Math.min(.85,top-.2);segment(s,sill,sill/2);segment(s,s.height-top,(s.height+top)/2);const glass=new THREE.MeshPhysicalMaterial({color:'#a5c5cf',transparent:true,opacity:.22,roughness:.15,metalness:.15,side:THREE.DoubleSide});segment(s,top-sill,(top+sill)/2,glass);}else{

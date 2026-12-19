@@ -1,7 +1,7 @@
 import clipping from './vendor/polygon-clipping.js';
 
 // 沿像素单元的边走，而不是取连通域外接框；这样凹角和房间空洞不会被填实。
-export function wallContoursFromMask(mask,width,height,{epsilon=1,orthogonalize=true,mergeCollinear=true,filterSmallContours=true}={}){
+export function wallContoursFromMask(mask,width,height,{epsilon=1,orthogonalize=true,mergeCollinear=true,filterSmallContours=true,diagonal=false}={}){
  if(!Number.isInteger(width)||!Number.isInteger(height)||width<1||height<1||mask.length!==width*height)throw new Error('墙体 mask 尺寸无效');
  if(!Number.isFinite(epsilon)||epsilon<0||epsilon>2)throw new Error('轮廓简化容差必须为 0–2 像素');
  const stride=width+1,edges=[],outgoing=new Map();
@@ -35,10 +35,14 @@ export function wallContoursFromMask(mask,width,height,{epsilon=1,orthogonalize=
  }
  const thickness=medianWallThickness(mask,width,height),filtered=filterSmallContours?filterSmallWallContours(solids,thickness):{contours:solids,removed:[],filledHoles:[]};
  const deviation=Math.max(1,Math.min(8,Math.max(width,height)/150));
- const baseline=orthogonalize?orthogonalizeWallContours(filtered.contours,{maxDeviation:deviation}):filtered.contours;
+ const slanted=diagonal?filtered.contours.map(s=>{
+  const candidate={...s,outer:smoothDiagonalRing(s.outer,thickness),holes:s.holes.map(r=>smoothDiagonalRing(r,thickness))};
+  return validShape(candidate)?candidate:s;
+ }):null;
+ const baseline=slanted||(orthogonalize?orthogonalizeWallContours(filtered.contours,{maxDeviation:deviation}):filtered.contours);
  let result=baseline,fitApplied=false,fitFidelity=null;
  // 已经稀疏的轮廓不必再拟合一次，避免干净小户型为了省几个点而改变真实墙角。
- if(mergeCollinear&&vertexCount(baseline)>120){
+ if(!diagonal&&mergeCollinear&&vertexCount(baseline)>120){
   const fitted=mergeCollinearWallContours(filtered.contours,{maxJitter:Math.max(1,Math.min(6,thickness/2))});
   const useDespike=vertexCount(baseline)>300;
   const despiked=useDespike?removeShortDiagonals(fitted,{maxDiag:8,maxLossRatio:.02}).shapes:fitted;
@@ -70,11 +74,22 @@ function simplifyOpen(points,epsilon){
  while(stack.length){const [a,b]=stack.pop();let max=epsilon*epsilon,index=-1;for(let i=a+1;i<b;i++){const d=segmentDistanceSquared(points[i],points[a],points[b]);if(d>max){max=d;index=i;}}if(index>=0){keep[index]=1;stack.push([a,index],[index,b]);}}
  return points.filter((_,i)=>keep[i]);
 }
-function simplifyRing(ring,epsilon){
+// On inclined plans each raster stair has a reflex corner. Preserve corners
+// larger than the local error budget, not every intermediate step.
+export function smoothDiagonalRing(ring,thickness){
+ if(ring.length<6)return ring;
+ const before=signedArea(ring);
+ for(const factor of [.22,.14,.08]){
+  const candidate=simplifyRing(ring,Math.min(3.5,thickness*factor),false);
+  if(Math.abs(signedArea(candidate)/before-1)<.075&&isSimpleRing(candidate))return candidate;
+ }
+ return ring;
+}
+function simplifyRing(ring,epsilon,lockCorners=true){
  if(epsilon===0||ring.length<5)return ring;
  const sign=Math.sign(signedArea(ring)),anchors=[0];
  // 长边围成的凹角必须留住；1px 台阶可平滑，但不能把门口或 L 形拐角拉直。
- for(let i=1;i<ring.length;i++){const a=ring[(i+ring.length-1)%ring.length],p=ring[i],b=ring[(i+1)%ring.length];const cross=(p[0]-a[0])*(b[1]-p[1])-(p[1]-a[1])*(b[0]-p[0]);if(cross*sign<0&&Math.hypot(p[0]-a[0],p[1]-a[1])>=2&&Math.hypot(b[0]-p[0],b[1]-p[1])>=2)anchors.push(i);}
+ if(lockCorners)for(let i=1;i<ring.length;i++){const a=ring[(i+ring.length-1)%ring.length],p=ring[i],b=ring[(i+1)%ring.length];const cross=(p[0]-a[0])*(b[1]-p[1])-(p[1]-a[1])*(b[0]-p[0]);if(cross*sign<0&&Math.hypot(p[0]-a[0],p[1]-a[1])>=2&&Math.hypot(b[0]-p[0],b[1]-p[1])>=2)anchors.push(i);}
  if(anchors.length===1){let far=1;for(let i=2;i<ring.length;i++)if(Math.hypot(ring[i][0]-ring[0][0],ring[i][1]-ring[0][1])>Math.hypot(ring[far][0]-ring[0][0],ring[far][1]-ring[0][1]))far=i;anchors.push(far);}
  anchors.sort((a,b)=>a-b);const out=[];
  for(let i=0;i<anchors.length;i++){const start=anchors[i],end=i+1<anchors.length?anchors[i+1]:ring.length+anchors[0],part=[];for(let j=start;j<=end;j++)part.push(ring[j%ring.length]);out.push(...simplifyOpen(part,epsilon).slice(0,-1));}

@@ -109,7 +109,7 @@ export function clipBayFloorPolygons(polygons,windows){
  for(const [windowIndex,w] of windows.entries()){
   const clip=w.wallSupport?.bay?.floorClip;if(!clip)continue;
   result=result.flatMap((p,index)=>{
-   const before=Math.abs(signedArea(p.polygon));let parts=clipping.difference([p.polygon],[ring(clip)]);
+   const before=Math.abs(signedArea(p.polygon));let parts=clipping.difference([p.polygon],[Array.isArray(clip)?clip:ring(clip)]);
    let after=parts.reduce((sum,part)=>sum+Math.abs(signedArea(part[0])),0);
    if(before-after<1e-6)return [p];
    if(parts.length>1){
@@ -128,5 +128,5 @@ export function clipBayFloorPolygons(polygons,windows){
  return {polygons:result,changes};
 }
 
-export function windowPanels(window){return window.bay?.panels?.length?window.bay.panels:[window];}
+export function windowPanels(window){return window.curve?.length?window.curve:window.bay?.panels?.length?window.bay.panels:[window];}
 export function rectangleRing(bounds){return ring(bounds);}

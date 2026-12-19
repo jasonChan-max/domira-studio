@@ -1,3 +1,4 @@
+import {loadOrt} from './plan-runtime.js';
 /**
  * 门/窗检测（YOLOv8n，自训）。和 wall-onnx.js 的分割互补：
  *   分割给墙／地板／屋外（像素级，IoU 0.82–0.91）
@@ -18,22 +19,12 @@ const CLASSES = ['door', 'window'];
 
 let sessionPromise = null;
 
-function loadOrt() {
-  if (window.ort) return Promise.resolve(window.ort);
-  return new Promise((resolve, reject) => {
-    const s = document.createElement('script');
-    s.src = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.min.js';
-    s.onload = () => (window.ort ? resolve(window.ort) : reject(new Error('onnxruntime 載入後仍未定義')));
-    s.onerror = () => reject(new Error('onnxruntime 載入失敗（CDN 不可達）'));
-    document.head.appendChild(s);
-  });
-}
+
 
 export async function loadDoorModel(url, onProgress) {
   if (sessionPromise) return sessionPromise;
   sessionPromise = (async () => {
     const ort = await loadOrt();
-    ort.env.wasm.proxy = typeof Worker !== 'undefined';
     let modelData = url;
     if (typeof onProgress === 'function') {
       const res = await fetch(url);

@@ -1,4 +1,5 @@
 import {deploymentInfo,writeAssetDeploymentInfo} from './deployment-info.mjs';
+import {packageRuntime,headerRules} from './plan-runtime.mjs';
 import {readFile,writeFile,mkdir,cp} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
 import {build} from 'esbuild';
@@ -13,5 +14,9 @@ await writeFile(new URL('dist/cloudflare/domira-api.js',root),result.outputFiles
 await cp(new URL('public/',root),new URL('dist/cloudflare/assets/',root),{recursive:true});
 await writeFile(new URL('dist/cloudflare/assets/api-config.js',root),'export const API_BASE='+JSON.stringify(apiURL.origin)+';\n');
 await writeFile(new URL('dist/cloudflare/deployment.json',root),JSON.stringify({frontend:webURL.origin,api:apiURL.origin,apiScript:'domira-api.js',staticDirectory:'assets',requiredSecrets:['RENDER_ACCESS_TOKEN'],optionalSecrets:['DEEPSEEK_API_KEY','LLM_API_KEY'],bindings:{AI:'Workers AI',RENDER_DB:'D1 database'}},null,2));
-await writeAssetDeploymentInfo(new URL('dist/cloudflare/assets/',root),info);
+const assets=new URL('dist/cloudflare/assets/',root);
+await packageRuntime(assets);
+// _headers is Cloudflare routing configuration and has no public asset URL.
+await writeFile(new URL('_headers',assets),headerRules);
+await writeAssetDeploymentInfo(assets,info);
 console.log('Prepared v2.0 Cloudflare API and static assets, including renovation quotation routes. No secrets included.');
