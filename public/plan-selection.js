@@ -39,10 +39,19 @@ export function selectHouseContours(contours,rooms,bridges=[]){
  const bounds=contours.map(contourBounds);
  const seed=[...rooms].sort((a,b)=>(b.pixels||b.area)-(a.pixels||a.area))[0];
  let region=seed?roomBounds(seed):bounds.reduce((a,b)=>a.w*a.h>b.w*b.h?a:b);
+ // A long facade can be disconnected at both ends by glazing. Only
+ // bridge through a measured floor that touches both components.
+ const floors=rooms.filter(r=>r.pixels>0).map(roomBounds);
  const kept=new Set(),linked=new Set();let changed=true;
  while(changed){
   changed=false;
   bounds.forEach((b,i)=>{if(!kept.has(i)&&overlaps(b,region,2)){kept.add(i);region=union(region,b);changed=true;}});
+  for(const [i,b] of bounds.entries()){
+   if(kept.has(i)||Math.max(b.w,b.h)<.25*Math.max(region.w,region.h))continue;
+   if(floors.some(f=>overlaps(f,region,3)&&overlaps(f,b,3))){
+    kept.add(i);region=union(region,b);changed=true;
+   }
+  }
   bridges.forEach(b=>{if(!linked.has(b)&&overlaps(b,region,2)){linked.add(b);region=union(region,b);changed=true;}});
  }
  const selected=contours.filter((_,i)=>kept.has(i));

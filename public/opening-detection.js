@@ -3,6 +3,18 @@ import {classifyOpeningByLocation,analyzeDoorArc} from './opening-location.js';
 import {obliqueWindow} from './oblique-window.js';
 export {classifyOpeningByLocation,hasDoorArc} from './opening-location.js';
 
+// Each leaf of a double entry sweeps only half the opening. Require two
+// separate hinges at opposite jambs, not two votes for the same arc.
+export function pairedSwing(box,gray){
+ const horizontal=box.w>=box.h,axis=horizontal?'x':'y',size=horizontal?'w':'h';
+ const half=box[size]/2;
+ if(!gray?.data||half<12||half<1.5*Math.min(box.w,box.h))return false;
+ const arcs=[0,1].map(i=>analyzeDoorArc({...box,[axis]:box[axis]+i*half,[size]:half},gray));
+ return arcs.every((a,i)=>a.found&&a.support>=.92&&a.leafSupport>=.7&&
+  Math.abs(a.center[axis]-box[axis]-i*2*half)<half*.15)&&
+  Math.abs(arcs[0].radius-arcs[1].radius)<half*.18;
+}
+
 export function classifyOpenings(openings,mask,width,height,imageGray,arcClassifier,windowEvidence=mask){
  const doors=[],windows=[],checks=[];
  for(const box of [...openings.doors.map(b=>({...b,cls:'door'})),...openings.windows.map(b=>({...b,cls:'window'}))]){
@@ -27,6 +39,9 @@ export function classifyOpenings(openings,mask,width,height,imageGray,arcClassif
   // Missing original pixels are uncertainty, not evidence that an arc is absent.
   const classification=location.kind==='exterior-opening'&&!arc.available?'unknown':location.kind;
   const inclined=box.cls==='window'&&openings.windowSource==='yolo'&&obliqueWindow(windowEvidence,width,height,box);
+  if(box.cls==='door'&&arc?.available&&!arc.found&&pairedSwing(box,imageGray)){
+   arc.found=true;arc.double=true;
+  }
   const isWindow=inclined||(classification==='exterior-opening'&&!arc.found);
   const candidate={...box,cls:isWindow?'window':'door',classification,location,arc,originalClass:box.cls};
   if(inclined)candidate.inclined=inclined;
@@ -54,7 +69,7 @@ export function doorsToHome(openings,frame,width,depth){
   const check={index,box:{x:box.x,y:box.y,w:box.w,h:box.h},score,longSide,shortSide,valid:reasons.length===0,reasons};checks.push(check);
   check.classification=box.classification??'unknown';
   check.kind=box.classification==='exterior-opening'&&box.arc?.found?'entrance':isSliding?'sliding':'swing';
-  if(check.valid)candidates.push({door:{...door,...(score===null?{}:{score}),kind:check.kind,sourceIndex:index},check,score});
+  if(check.valid)candidates.push({door:{...door,...(score===null?{}:{score}),kind:check.kind,...(box.arc?.double?{double:true}:{}),sourceIndex:index},check,score});
   else rejected.push(check);
  }
  // 同一个门洞只放一个门。同一面墙上沿墙方向重叠超过 60% 就是同一个洞——
@@ -109,7 +124,10 @@ export function filterDoorsByMaskClass(doors, mask, width, height, { minWindowRa
    for (let x = x0; x <= x1; x++) { n++; if (mask[row + x] === WINDOW_CLASS) win++; }
   }
   const winRatio = n ? win / n : 0;
-  const entrance=d.originalClass==='door'&&d.score>=.6&&d.arc?.found&&d.arc.support>=.95&&d.arc.leafSupport>=.9;
+  // A complete quarter circle and matching leaf can survive a
+  // window-dominated mask when the arc classifier is also non-negligible.
+  const entrance=d.arc?.found&&d.arc.support>=.95&&d.arc.leafSupport>=.9&&
+   ((d.originalClass==='door'&&d.score>=.6)||(d.arc.modelScore>=.2&&d.arc.leafSupport>=.98));
   if (winRatio > minWindowRatio&&!entrance) rejected.push({ ...d, windowRatio: +winRatio.toFixed(3), rejectReason: '框內是窗，不是門洞' });
   else kept.push(d);
  }

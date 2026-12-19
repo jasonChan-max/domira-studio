@@ -10,6 +10,8 @@
 // 邊界：只認阿拉伯數字與小數點，不認中文（房間名稱由使用者自己填）。所以語言包用
 // eng 就夠，tessdata_fast 4 MB，全部放本機，展覽斷網也能跑。
 
+import {dimensionSpans} from './plan-calibration.js';
+import {imageGrayFromImageData} from './opening-location.js';
 let workerPromise = null;
 
 const VENDOR = new URL('./vendor/tesseract/', import.meta.url).href;
@@ -49,8 +51,42 @@ async function loadWorker() {
  */
 export async function readPlanNumbers(canvas) {
   const worker = await loadWorker();
-  const { data } = await worker.recognize(preprocess(canvas));
-  return { text: data.text || '', ...parsePlanNumbers(data.text || '') };
+  const gray=imageGrayFromImageData(canvas.getContext('2d').getImageData(0,0,canvas.width,canvas.height));
+  const spans=dimensionSpans(gray);
+  const { data } = await worker.recognize(preprocess(canvas),{tessedit_pageseg_mode:'11'},{text:true,blocks:true});
+  const words=lines(data).flatMap(line=>line.words.map(w=>({
+   text:w.text,x:(w.bbox.x0+w.bbox.x1)/4,y:(w.bbox.y0+w.bbox.y1)/4
+  })));
+  const labels=await readDimensionLabels(canvas,spans,worker);
+  return { text:data.text||'',words,spans:labels,...parsePlanNumbers(data.text||'') };
+}
+
+function lines(data){
+ return (data.blocks||[]).flatMap(b=>b.paragraphs.flatMap(p=>p.lines));
+}
+
+// Pack the centred labels into one OCR call. Vertical drafting labels are
+// rotated so that the same recogniser reads both axes at the same scale.
+async function readDimensionLabels(source,spans,worker){
+ if(!spans.length)return [];
+ const page=document.createElement('canvas'),pitch=84;
+ page.width=300;page.height=pitch*spans.length;
+ const ctx=page.getContext('2d');
+ ctx.fillStyle='white';ctx.fillRect(0,0,page.width,page.height);
+ spans.forEach(({horizontal,line,start,end},i)=>{
+  const mid=(start+end)/2;
+  ctx.save();ctx.translate(150,pitch*i+pitch/2);ctx.scale(3,3);
+  ctx.beginPath();ctx.rect(-32,-8,64,16);ctx.clip();
+  if(!horizontal)ctx.rotate(Math.PI/2);
+  ctx.drawImage(source,horizontal?-mid:8-line,horizontal?8-line:-mid);
+  ctx.restore();
+ });
+ const {data}=await worker.recognize(page,{tessedit_pageseg_mode:'6',tessedit_char_whitelist:'0123456789'},{blocks:true,text:true});
+ for(const l of lines(data)){
+  const row=Math.floor((l.bbox.y0+l.bbox.y1)/2/pitch),text=l.text.trim();
+  if(spans[row]&&/^\d{3,5}$/.test(text))spans[row].mm=Number(text);
+ }
+ return spans;
 }
 
 function preprocess(canvas) {

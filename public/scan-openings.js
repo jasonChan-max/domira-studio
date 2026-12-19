@@ -60,3 +60,57 @@ export function glazedStrip(box,mask,gray,width,height){
   cx:(f.x0+f.x1)/2,cy:(f.y0+f.y1)/2,cls:'window',source:'scan',
   wallSupport:{valid:true,footprint:f,mullionSamples:best}};
 }
+
+// Scan both orientations for a double white strip with a grey mullion,
+// bounded by two printed rails. Check the floor and paper on opposite sides.
+export function facadeGlass(mask,gray,width,height,frame){
+ const panes=[];
+ if(!gray?.data||gray.data.length!==width*height||!frame)return panes;
+ const g=gray.data;
+ for(const horizontal of [true,false]){
+  const stride=horizontal?width:1,along=horizontal?1:width;
+  const length=horizontal?width:height,rows=horizontal?height:width;
+  for(let v=12;v<rows-12;v++){
+   let start=-1,last=-1;
+   const finish=()=>{
+    const span=last-start+1;
+    if(span<24)return;
+    for(const sign of [-1,1]){
+     let votes=0,depth=0;
+     for(let s=1;s<=15;s++){
+      const i=v*stride+Math.floor(start+s*span/16)*along;
+      const n=sign*stride;
+      if(g[i+9*n]<235||g[i+11*n]<235||g[i-10*n]>235||mask[i-11*n]!==0)continue;
+      const rail=d=>g[i+d*stride]<209&&g[i+(d-Math.sign(d))*stride]>225;
+      const a=[2,3,4,5,6,7].find(d=>rail(-d)),b=[2,3,4,5,6,7].find(rail);
+      if(a&&b){votes++;depth+=a+b+2;}
+     }
+     if(votes<10)continue;
+     const t=depth/votes;
+     if(span<2.5*t)continue;
+     const x=horizontal?start:v+.5-t/2,y=horizontal?v+.5-t/2:start;
+     const w=horizontal?span:t,h=horizontal?t:span,cx=x+w/2,cy=y+h/2;
+     if(cx<frame.x-t||cx>frame.x+frame.w+t||cy<frame.y-t||cy>frame.y+frame.h+t)continue;
+     if(panes.some(p=>Math.abs(cx-p.cx)<w/2&&Math.abs(cy-p.cy)<h/2))continue;
+     panes.push({x,y,w,h,cx,cy,horizontal,cls:'window',source:'scan',
+      wallSupport:{valid:true,footprint:{x0:x,y0:y,x1:x+w,y1:y+h},votes}});
+    }
+   };
+   for(let u=0;u<length;u++){
+    const i=v*stride+u*along;
+    if(g[i]<85||g[i]>205||Math.max(g[i-stride],g[i-2*stride])<229||
+       Math.max(g[i+stride],g[i+2*stride])<229)continue;
+    // Small breaks at a mullion are allowed unless a solid wall separates the panes.
+    let split=u-last>12;
+    if(!split&&u-last>3)for(let j=last+1;j<u;j++){
+     const k=v*stride+j*along;
+     if(g[k]<140&&g[k-2*stride]<180&&g[k+2*stride]<180){split=true;break;}
+    }
+    if(start<0||split){if(start>=0)finish();start=u;}
+    last=u;
+   }
+   if(start>=0)finish();
+  }
+ }
+ return panes;
+}

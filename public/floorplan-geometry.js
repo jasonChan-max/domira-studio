@@ -2,11 +2,12 @@ import {wallLinesFromMask,wallBlocksFromMask} from './wall-onnx.js';
 import {roomsFromMask} from './room-polygon.js';
 import {wallContoursFromMask,smoothDiagonalRing} from './wall-contours.js';
 import {selectOpenings,classifyOpenings,openingsToHome,doorsToHome,filterDoorsByMaskClass} from './opening-detection.js';
+import {measureHome} from './plan-area.js';
 import {roomsFromPolygons} from './home-domain.js';
+import {facadeGlass,glazedStrip} from './scan-openings.js';
 import {closeDetectedDoorFloors,selectHouseContours,roomsWithinHouse,mergeRoomFragments,selectSupportedWindows} from './plan-selection.js';
 import {clipBayFloorPolygons} from './bay-window.js';
 import {projectedWindows} from './projected-window.js';
-import {glazedStrip} from './scan-openings.js';
 import {resolveOpeningConflicts} from './opening-conflicts.js';
 import {inclinedBays,paneBesideBay} from './inclined-bay.js';
 import {obliqueDoor} from './oblique-window.js';
@@ -93,6 +94,16 @@ export function geometryFromSegmentation(result,boxes,options={}){
   }
  }
  solidDoors=resolveOpeningConflicts(solidDoors,supported,options.imageGray,doorGeometry.rejected);
+ if(!diagonal&&result.windowEvidence){
+  const samePane=(a,b)=>Math.abs(a.cx-b.cx)<.46*(a.w+b.w)&&Math.abs(a.cy-b.cy)<.46*(a.h+b.h);
+  for(const p of facadeGlass(mask,options.imageGray,width,height,frame)){
+   if(solidDoors.some(d=>samePane(d,p))||supported.windows.some(w=>samePane(w,p)))continue;
+   supported.windows.push(p);supported.recovered.push(p);
+  }
+  supported.windows=supported.windows.filter((p,i,all)=>!all.slice(0,i).some(w=>
+   !w.wallSupport?.bay&&!p.wallSupport?.bay&&Math.abs(w.cx-p.cx)<.25*Math.min(w.w,p.w)&&
+   Math.abs(w.cy-p.cy)<.25*Math.min(w.h,p.h)));
+ }
  const barriers=[...solidDoors,...supported.windows.filter(w=>w.source==='scan')];
  const closedMask=closeDetectedDoorFloors(mask,width,height,barriers),roomCandidates=roomsFromMask(closedMask,width,height);
  const inside=roomsWithinHouse(roomCandidates,frame),merged=mergeRoomFragments(inside,closedMask,width,height),bayFloors=clipBayFloorPolygons(merged.rooms,supported.windows),polygons=bayFloors.polygons;
@@ -118,20 +129,6 @@ export function homeFromRecognition(result,width,depth,options={}){
  home.rooms=home.rooms.filter(r=>Math.min(r.width,r.depth)>=.6);
  if(!home.rooms.length)throw new Error('没有短边达到 0.6m 的有效房间，请核对比例尺或图纸');
  home.rooms.forEach((r,i)=>{r.id='space-'+i;});
- // 2026-12-07：房间多边形沿墙中线画，含半个墙厚。用户要「净面积」（和图上标注对得上），
- // 在 home.walls 建好之后统一扣掉——形状（polygon）不动，只改 area_sqm。
- // 墙厚取 blocks 的短边中位数（米）。
- const wallBlocks=home.walls?.blocks||[];
- // home.walls.blocks 已经带 thickness（米，见 home-domain.js 第 721 行），直接用。
- const wallTs=wallBlocks.map(b=>b&&b.thickness).filter(v=>Number.isFinite(v)&&v>0).sort((a,b)=>a-b);
- const wallT=wallTs.length?wallTs[Math.floor(wallTs.length/2)]:0;
- if(wallT>0)for(const r of home.rooms){
-  const poly=r.polygon||[];
-  let peri=0;
-  for(let i=0;i<poly.length;i++){const a=poly[i],b=poly[(i+1)%poly.length];peri+=Math.hypot(b[0]-a[0],b[1]-a[1]);}
-  const net=(r.area_sqm||0)-peri*wallT/2;
-  if(net>0.1)r.area_sqm=Math.round(net*1000)/1000;
- }
  home.summary='房間位置與形狀由分割模型直接從圖上辨識（'+home.rooms.length+' 間），不是 AI 目測的矩形。';
  home.selection={...result.selection,rooms:{...result.selection?.rooms,removedBelowMinimum:rejected.map(r=>({name:r.name,width:r.width,depth:r.depth})),kept:home.rooms.length}};
  home.windowSource=result.windowSource;
@@ -139,6 +136,8 @@ export function homeFromRecognition(result,width,depth,options={}){
  home.doors=doorSelection.doors;
  home.selection.doors={raw:doorSelection.raw,kept:doorSelection.kept,checks:doorSelection.checks,rejected:doorSelection.rejected};
  home.windows=openingsToHome(result.windows,result.frame,width,depth);
+ home.measurements=measureHome(home);
+ if(home.measurements)for(const room of home.rooms)room.notes='面積按地板輪廓扣除牆體及窗台估算。';
  return home;
 }
 

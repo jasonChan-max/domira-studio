@@ -644,7 +644,7 @@ export function roomsFromPolygons(polys,segW,segH,width,depth,options={}){
   const rw=Math.max(.4,Math.max(...xs)-Math.min(...xs));
   const rd=Math.max(.4,Math.max(...ys)-Math.min(...ys));
   rooms.push({
-   id:'space-'+index,
+   id:'space-'+index,polygonIndex:index,
    name:namePrefix+(index+1),
    kind:'other',
    purpose:'living',
