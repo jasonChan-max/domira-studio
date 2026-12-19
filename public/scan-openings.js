@@ -114,3 +114,110 @@ export function facadeGlass(mask,gray,width,height,frame){
  }
  return panes;
 }
+
+// A shallow glazed recess can look like a slider at its inner edge.
+// Require two measured returns, at least one glazed.
+export function tracedBay(window,doors,gray){
+ const {data,width,height}=gray||{};
+ if(!data||window.wallSupport?.bay||window.wallSupport?.curve||window.wallSupport?.oblique)return null;
+ const h=window.horizontal,len=h?window.w:window.h,t=h?window.h:window.w;
+ if(len<5*t||t<4)return null;
+ const mid=h?window.cx:window.cy,front=h?window.cy:window.cx;
+ const at=(a,b)=>{
+  const x=Math.floor(h?a:b),y=Math.floor(h?b:a);
+  return x>=0&&y>=0&&x<width&&y<height?data[y*width+x]:undefined;
+ };
+ const rect=(a,b,c,d)=>h?{x0:a,x1:b,y0:Math.min(c,d),y1:Math.max(c,d)}:
+  {x0:Math.min(c,d),x1:Math.max(c,d),y0:a,y1:b};
+ for(const door of doors){
+  if(door.horizontal!==h||door.arc?.found||door.wallSupport?.oblique)continue;
+  const root=h?door.cy:door.cx,span=h?door.w:door.h;
+  const depth=Math.abs(front-root),sign=Math.sign(front-root);
+  if(depth<1.6*t||depth>Math.min(5*t,.38*len)||Math.abs(span-len)>.24*len||
+     Math.abs((h?door.cx:door.cy)-mid)>.12*len)continue;
+  function trace(end){
+   let best=null;
+   for(let a=Math.floor(mid+end*len/2-t);a<=mid+end*len/2+t;a++){
+    let votes=0;
+    for(let k=0;k<9;k++){
+     const b=front-sign*depth*(.25+k*.047);
+     const white=s=>[1,2,3,4].some(d=>at(a+s*d,b)>227);
+     if(at(a,b)>80&&at(a,b)<210&&white(-1)&&white(1)&&at(a+end*(t+2),b)>227)votes++;
+    }
+    if(!best||votes>best.votes)best={a:a+.5,votes};
+   }
+   return best;
+  }
+  const l=trace(-1),r=trace(1);
+  if(Math.max(l.votes,r.votes)<5)continue;
+  // A corner bay can terminate against a solid pier on one side.
+  for(const [p,end] of [[l,-1],[r,1]]){
+   if(p.votes>=5)continue;
+   const edge=mid+end*len/2;
+   let matches=0;
+   for(let i=1;i<=8;i++){
+    const b=front-sign*depth*i/10;
+    if(at(edge+end*t*.4,b)<190&&at(edge+end*t*.85,b)<190&&at(edge+end*t*2,b)>227)matches++;
+   }
+   if(matches>=6){p.solid=true;p.a=edge;}
+  }
+  if([l,r].some(p=>p.votes<5&&!p.solid)||Math.abs(r.a-l.a-len)>t*1.6)continue;
+  const half=t/2,footprint=rect(l.a,r.a,front-half,front+half);
+  const seat=rect(l.a-half,r.a+half,root,front+sign*half);
+  const panels=[{horizontal:h,footprint},...[l,r].filter(p=>!p.solid).map(({a})=>({horizontal:!h,footprint:rect(a-half,a+half,root,front)}))];
+  const bay={side:h?(sign>0?'bottom':'top'):(sign>0?'right':'left'),rootLine:root,frontLine:front,
+   projection:depth,thickness:t,panels,seatFootprint:seat,floorClip:seat,returnVotes:[l.votes,r.votes]};
+  return {door,bay,footprint};
+ }
+ return null;
+}
+
+// Some shallow seats have masonry on both sides. Require a bounded,
+// unbroken white inner band plus two solid jambs with paper behind them.
+export function masonryBay(w,gray,doors){
+ if(!gray?.data||w.wallSupport?.bay||!w.wallSupport?.mullionSamples)return null;
+ const h=w.horizontal,t=h?w.h:w.w,len=h?w.w:w.h,mid=h?w.cx:w.cy,edge=h?w.cy:w.cx;
+ if(len<6*t)return null;
+ const at=(u,v)=>{
+  const x=Math.floor(h?u:v),y=Math.floor(h?v:u);
+  return x>=0&&y>=0&&x<gray.width&&y<gray.height?gray.data[y*gray.width+x]:undefined;
+ };
+ const rect=(a,b,c,d)=>h?{x0:a,x1:b,y0:Math.min(c,d),y1:Math.max(c,d)}:
+  {x0:Math.min(c,d),x1:Math.max(c,d),y0:a,y1:b};
+ for(const sign of [-1,1]){
+  const across=(v,match)=>{
+   let votes=0;
+   for(let j=-6;j<=6;j++)if(match(at(mid+j*len/15,v)))votes++;
+   return votes>=11;
+  };
+  if(!across(edge+sign*t,a=>a>236))continue;
+  for(let d=Math.ceil(2*t);d<=Math.min(5*t,len*.42);d++){
+   const root=edge-sign*d;
+   if(!across(root,a=>a>230)||!across(root-sign*2,a=>a>230)||
+      !across(root+sign*2,a=>a>230)||!across(root-sign*t,a=>a<210)||
+      !across(edge-sign*d*.5,a=>a<208))continue;
+   const jamb=end=>{
+    for(let i=-Math.round(.5*t);i<t;i++){
+     const u=mid+end*(len/2+i);
+     let solid=0;
+     for(let j=2;j<=6;j++){
+      const v=edge-sign*d*j/10,a=at(u+end*.25*t,v),b=at(u+end*.65*t,v);
+      if(a<183&&Math.abs(a-b)<6&&at(u+end*1.6*t,v)>235)solid++;
+     }
+     if(solid>=4)return u;
+    }
+   };
+   const l=jamb(-1),r=jamb(1);
+   if(!Number.isFinite(l+r))continue;
+   const conflicts=doors.filter(b=>Math.abs((h?b.cx:b.cy)-mid)<len/2&&Math.abs((h?b.cy:b.cx)-root)<t);
+   if(conflicts.some(b=>b.arc?.found||b.horizontal!==h||Math.abs((h?b.w:b.h)-len)>.22*len))continue;
+   const front=edge-sign*t/2,footprint=rect(l,r,front-t/2,front+t/2);
+   const seat=rect(l,r,root,front+sign*t/2);
+   const sides=[rect(l-t,l,root,edge),rect(r,r+t,root,edge)];
+   const bay={side:h?(sign>0?'bottom':'top'):(sign>0?'right':'left'),rootLine:root,frontLine:front,
+    projection:Math.abs(root-front),thickness:t,panels:[{horizontal:h,footprint}],seatFootprint:seat,floorClip:seat,sides};
+   return {bay,footprint,conflicts};
+  }
+ }
+ return null;
+}

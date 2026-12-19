@@ -1,3 +1,4 @@
+import {stairLayout} from './plan-stairs.js';
 import {CARE_FLOORING} from './care-flooring.js';
 import * as THREE from './vendor/three.module.js';
 import {box} from './furniture.js';
@@ -73,6 +74,15 @@ const wallMaterial=new THREE.MeshStandardMaterial({color:'#d8ddd3',roughness:.82
  const useContours=polygonHome&&home.walls?.contours?.length>0;
  const useBlocks=!useContours&&wallBlocks.length>0&&polygonHome;
  if(useContours)for(const mesh of buildContourWallMeshes(home,wallMaterial,overview))group.add(mesh);
+ for(const stair of home.stairs||[]){
+  if(stair.disabled)continue;
+  for(const p of stairLayout(home,stair)?.parts||[]){
+   const thickness=Math.min(.22,p.top);
+   const slab=box(group,p.w,thickness,p.d,p.kind==='landing'?'#ab8058':'#c59765',p.x,Math.min(p.top,home.height-.004)-thickness/2,p.z);
+   slab.userData.stair=p.kind;
+   slab.castShadow=!overview;
+  }
+ }
  const blockWindows=new Set();
  const blockGlass=new THREE.MeshPhysicalMaterial({color:'#a5c5cf',transparent:true,opacity:.4,roughness:.15,metalness:.15,side:THREE.DoubleSide});
  if(useBlocks){

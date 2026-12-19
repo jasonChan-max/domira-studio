@@ -1,8 +1,19 @@
+import {stairLayout} from './plan-stairs.js';
 import clipping from './vendor/polygon-clipping.js';
 
 // Work in the same world coordinates as the overview until the final group
 // translation. A room's polygon is relative to its centroid, not its bbox.
 export function roomStructure(home,room){
+ // Keep the whole flight and landing together in the room editor.
+ const stair=home.stairs?.find(s=>!s.disabled&&s.rooms.includes(room.id)&&stairLayout(home,s));
+ if(stair){
+  const rooms=home.rooms.filter(r=>stair.rooms.includes(r.id));
+  const parts=rooms.map(r=>roomStructure({...home,stairs:[]},r));
+  const source=parts.flatMap(p=>p.walls.contours.map(c=>[c.outer,...c.holes]));
+  const contours=source.length?clipping.union(...source).map(([outer,...holes])=>({outer,holes})):[];
+  const collect=key=>[...new Set(parts.flatMap(p=>p[key]))];
+  return {...home,rooms,stairs:[stair],walls:{...home.walls,contours},doors:collect('doors'),windows:collect('windows')};
+ }
  const ring=room.polygon.map(([x,z])=>[x+room.x,z+room.z]);
  const widths=(home.walls.blocks||[]).map(b=>b.thickness).filter(t=>t>0).sort((a,b)=>a-b);
  const pad=Math.min(.4,Math.max(.12,widths[Math.floor(widths.length/2)]||.18));

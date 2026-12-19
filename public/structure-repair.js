@@ -14,9 +14,31 @@ export function repairWallGaps(mask,width,height,imageGray,boxes=[]){
     const start=i;
     while(i<length&&mask[base+i*step]===0)i++;
     const gap=i-start;
-    if(gap<2||gap>2*limit||i>=length-1)continue;
+    if(gap>2*limit||i>=length-1)continue;
     const left=base+(start-1)*step,right=base+i*step;
     if(mask[right]!==1||mask[right+step]!==1||mask[left-step]!==1)continue;
+    // A short notch may leave only a one-pixel connection. Measure
+    // the actual stripe in RGB, including both edges, before filling.
+    if(gap<=Math.min(24,limit)&&start>=5&&i+5<length){
+     const tone=gray[left],matches=q=>Math.abs(gray[q]-tone)<=9;
+     let lo=0,hi=0;
+     while(lo<row-1&&lo<12&&matches(left-(lo+1)*cross))lo++;
+     while(hi<rows-row-2&&hi<12&&matches(left+(hi+1)*cross))hi++;
+     const stripe=lo+hi+1,x=horizontal?start:row,y=horizontal?row:start;
+     let aligned=tone<185&&stripe>=2&&stripe<=12&&gap<=3*stripe;
+     for(let t=start-4;aligned&&t<i+4;t++){
+      const q=base+t*step;
+      if((t<start||t>=i)&&mask[q]!==1)aligned=false;
+      if(!matches(q)||!matches(q-lo*cross)||!matches(q+hi*cross)||
+       gray[q-(lo+1)*cross]<tone+12||gray[q+(hi+1)*cross]<tone+12)aligned=false;
+     }
+     if(aligned&&!boxes.some(b=>x+(horizontal?gap:1)>b.x&&x<b.x+b.w&&y+(horizontal?1:gap)>b.y&&y<b.y+b.h)){
+      for(let t=start;t<i;t++)out[base+step*t]=1;
+      repairs.push({x,y,horizontal,gap,thickness:stripe,source:'stripe'});
+      continue;
+     }
+    }
+    if(gap<2)continue;
     // Require a local wall run, allowing one end to be a perpendicular T junction.
     for(const sign of [-1,1]){
      const anchor=sign<0?left:right;

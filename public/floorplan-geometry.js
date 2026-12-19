@@ -4,7 +4,7 @@ import {wallContoursFromMask,smoothDiagonalRing} from './wall-contours.js';
 import {selectOpenings,classifyOpenings,openingsToHome,doorsToHome,filterDoorsByMaskClass} from './opening-detection.js';
 import {measureHome} from './plan-area.js';
 import {roomsFromPolygons} from './home-domain.js';
-import {facadeGlass,glazedStrip} from './scan-openings.js';
+import {facadeGlass,glazedStrip,tracedBay,masonryBay} from './scan-openings.js';
 import {closeDetectedDoorFloors,selectHouseContours,roomsWithinHouse,mergeRoomFragments,selectSupportedWindows} from './plan-selection.js';
 import {clipBayFloorPolygons} from './bay-window.js';
 import {projectedWindows} from './projected-window.js';
@@ -104,7 +104,26 @@ export function geometryFromSegmentation(result,boxes,options={}){
    !w.wallSupport?.bay&&!p.wallSupport?.bay&&Math.abs(w.cx-p.cx)<.25*Math.min(w.w,p.w)&&
    Math.abs(w.cy-p.cy)<.25*Math.min(w.h,p.h)));
  }
- const barriers=[...solidDoors,...supported.windows.filter(w=>w.source==='scan')];
+ const bayRoots=[];
+ if(!diagonal)for(const w of supported.windows){
+  const masonry=masonryBay(w,options.imageGray,solidDoors);
+  if(masonry){
+   const {bay,footprint,conflicts}=masonry;
+   w.wallSupport={...w.wallSupport,bay,footprint};
+   for(const {x0,y0,x1,y1} of bay.sides)contours.push({outer:[[x0,y0],[x1,y0],[x1,y1],[x0,y1]],holes:[]});
+   supported.reclassifiedDoors.push(...conflicts);
+   bayRoots.push(...conflicts);
+   solidDoors=solidDoors.filter(d=>!conflicts.includes(d));
+   continue;
+  }
+  const trace=tracedBay(w,solidDoors,options.imageGray);
+  if(!trace)continue;
+  w.wallSupport={...w.wallSupport,footprint:trace.footprint,bay:trace.bay};
+  supported.reclassifiedDoors.push(trace.door);
+  bayRoots.push(trace.door);
+  solidDoors=solidDoors.filter(d=>d!==trace.door);
+ }
+ const barriers=[...bayRoots,...solidDoors,...supported.windows.filter(w=>w.source==='scan')];
  const closedMask=closeDetectedDoorFloors(mask,width,height,barriers),roomCandidates=roomsFromMask(closedMask,width,height);
  const inside=roomsWithinHouse(roomCandidates,frame),merged=mergeRoomFragments(inside,closedMask,width,height),bayFloors=clipBayFloorPolygons(merged.rooms,supported.windows),polygons=bayFloors.polygons;
  // A long narrow strip between the facade and the dimension line can

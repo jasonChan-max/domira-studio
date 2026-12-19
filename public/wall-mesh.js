@@ -1,6 +1,7 @@
 import * as THREE from './vendor/three.module.js';
 import clipping from './vendor/polygon-clipping.js';
 import {openingsOnBlock} from './wall-openings.js';
+import {stairLayout} from './plan-stairs.js';
 import {windowPanels} from './bay-window.js';
 
 const closed=ring=>ring.length&&ring[0][0]===ring.at(-1)[0]&&ring[0][1]===ring.at(-1)[1]?ring:[...ring,ring[0]];
@@ -28,6 +29,14 @@ function doorCut(o,b){
 export function contourWallLayers(home){
  const source=(home.walls?.contours||[]).map(s=>[closed(s.outer),...(s.holes||[]).map(closed)]);
  if(!source.length)return [];
+ const openingsForStairs=[];
+ // Clear the two internal divider strips only. Keep the perimeter of the stairwell.
+ for(const stair of home.stairs||[]){
+  if(stair.disabled)continue;
+  for(const p of stairLayout(home,stair)?.cuts||[])openingsForStairs.push(rectangle({
+   x0:p.x-p.w/2,x1:p.x+p.w/2,y0:p.z-p.d/2,y1:p.z+p.d/2
+  }));
+ }
  const height=home.height,blocks=home.walls?.blocks||[],openings=[],baySeats=[];
  for(const [kind,list] of [['door',home.doors||[]],['window',home.windows||[]]])for(const o of list){
   if(o.bay?.seat||o.curve){
@@ -74,12 +83,14 @@ export function contourWallLayers(home){
  }
  // 门窗原本可把 wall 类切成两块；补回洞口的平面范围后再按高度切除，过梁才会连续。
 
- const heights=[...new Set([0,height,...openings.flatMap(o=>[o.bottom,o.top])])].sort((a,b)=>a-b),layers=[];
+ const heights=[...new Set([0,height,...(openingsForStairs.length?[.1]:[]),...openings.flatMap(o=>[o.bottom,o.top])])].sort((a,b)=>a-b),layers=[];
  for(let i=1;i<heights.length;i++){
   const bottom=heights[i-1],top=heights[i];if(top-bottom<1e-6)continue;
   const mid=(bottom+top)/2,cuts=openings.filter(o=>mid>o.bottom&&mid<o.top).map(o=>o.cutPolygon||o.polygon);
   const filled=openings.filter(o=>mid<=o.bottom||mid>=o.top).map(o=>o.polygon);
   const envelope=filled.length?clipping.union(source,...filled):source;
+  // Keep the low structural base beneath the flights. It is not walkable floor.
+  if(mid>.1)cuts.push(...openingsForStairs);
   let polygons=cuts.length?clipping.difference(envelope,...cuts):envelope;
   const seats=baySeats.filter(seat=>mid<seat.top).map(seat=>seat.polygon);
   if(seats.length)polygons=clipping.union(polygons,...seats);
