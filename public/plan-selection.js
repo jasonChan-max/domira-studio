@@ -1,5 +1,5 @@
 import clipping from './vendor/polygon-clipping.js';
-import {solidThroughOpening,glazedStrip} from './scan-openings.js';
+import {solidThroughOpening,glazedStrip,tracePrintedPane} from './scan-openings.js';
 import {signedArea} from './wall-contours.js';
 import {wallBlocksFromMask} from './wall-onnx.js';
 import {windowsFromMask} from './room-polygon.js';
@@ -227,7 +227,7 @@ function withWallSupport(box,check){
  return f?{...box,sourceBox:{...box},x:f.x0,y:f.y0,w:f.x1-f.x0,h:f.y1-f.y0,cx:(f.x0+f.x1)/2,cy:(f.y0+f.y1)/2,horizontal:box.horizontal??(box.w>=box.h),wallSupport:check}:{...box,wallSupport:check};
 }
 export function selectSupportedWindows(mask,width,height,windows,frame,{blocks,recoverFromSegmentation=false,doors=[],windowEvidence,accessDoors=[],imageGray}={}){
- const kept=[],rejected=[],checks=[],recovered=[],reclassifiedDoors=[];blocks??=wallBlocksFromMask(mask,width,height);
+ const kept=[],rejected=[],checks=[],recovered=[],reclassifiedDoors=[],recovery=[];blocks??=wallBlocksFromMask(mask,width,height);
  for(const [index,box] of windows.entries()){
   let check=box.inclined||assessWindowSupport(mask,width,height,box,frame,{blocks});
   if(!check.valid&&check.nearestWall&&!check.withinWallDistance&&check.contentRatio>.5&&check.aspectRatio>=MIN_BAY_WINDOW_ASPECT){
@@ -254,23 +254,47 @@ export function selectSupportedWindows(mask,width,height,windows,frame,{blocks,r
     kept.push(pane);checks.push({index,box,...pane.wallSupport});continue;
    }
   }
+  const f=check.footprint;
+  const oversized=f&&(box.horizontal?f.y1-f.y0:f.x1-f.x0)>Math.min(box.w,box.h);
+  if(!check.bay&&box.originalClass==='window'&&box.classification==='exterior-opening'&&
+     (oversized||(!check.valid&&check.contentRatio>.5&&check.withinWallDistance))&&
+     !accessDoors.some(d=>d.arc?.found&&openingOverlap(d,box)>.65)){
+   const pane=tracePrintedPane(box,imageGray);
+   if(pane){
+    const prior=check;
+    check={...check,footprint:undefined,reason:undefined,...pane};
+    if(!prior.valid)check.priorReason=prior.reason;
+   }
+  }
   check=protectBalcony(check,accessDoors);
   if(check.valid&&solidThroughOpening({...box,wallSupport:check},windowEvidence,imageGray,width,height))check={...check,valid:false,reason:'原圖及分割均為連續實牆'};
   checks.push({index,box,...check});
-  if(check.valid)kept.push(withWallSupport(box,check));else rejected.push({index,box,...check});
+  if(check.valid){
+   kept.push(withWallSupport(box,check));
+   if(check.priorReason)recovered.push({box,...check,source:'rails'});
+  }else rejected.push({index,box,...check});
  }
  if(recoverFromSegmentation)for(const box of windowsFromMask(mask,width,height)){
-  if(kept.some(w=>openingOverlap(w,box)>.5)||accessDoors.some(d=>d.arc?.found&&d.originalClass==='door'&&openingOverlap(d,box)>.65))continue;
+  const skip=(code,reason,details={})=>recovery.push({box,valid:false,code,reason,...details});
+  if(box.w<=0||box.h<=0){skip('empty','分割連通域沒有寬度或高度');continue;}
+  const duplicate=kept.find(w=>openingOverlap(w,box)>.5);
+  if(duplicate){skip('duplicate','已有重疊窗框',{overlap:openingOverlap(duplicate,box)});continue;}
+  const access=accessDoors.find(d=>d.arc?.found&&d.originalClass==='door'&&openingOverlap(d,box)>.65);
+  if(access){skip('access-door','與有門弧的出入口重疊',{overlap:openingOverlap(access,box)});continue;}
   const check=protectBalcony(assessWindowSupport(mask,width,height,box,frame,{blocks}),accessDoors);
   if(solidThroughOpening({...box,wallSupport:check},windowEvidence,imageGray,width,height)){
+   skip('solid-wall','原圖及分割均為連續實牆');
    rejected.push({box,...check,valid:false,reason:'原圖及分割均為連續實牆'});continue;
   }
-  if(!check.valid||box.area/(box.w*box.h)<.6&&!check.bay)continue;
+  if(!check.valid){skip('support',check.reason||'缺少牆體或室內外證據');continue;}
+  const fill=box.area/(box.w*box.h);
+  if(fill<.6&&!check.bay){skip('sparse','分割窗像素未覆蓋候選框六成',{fill});continue;}
+  recovery.push({box,valid:true,code:'recovered'});
   // 检测器把真窗叫成门时，必须同时有分割窗类和外墙证据；不能单凭低置信度就改分类。
   // U 形框包含窗台和内缘，不能仅因 bbox 重叠就删除仍待人工确认的门候选。
   const conflicts=check.bay?[]:doors.filter(d=>openingOverlap(d,box)>.65);
   const windowBox=withWallSupport({...box,cls:'window',source:'segmentation'},check);kept.push(windowBox);
   recovered.push({box,...check});reclassifiedDoors.push(...conflicts);
  }
- return {windows:kept,doors:doors.filter(d=>!reclassifiedDoors.includes(d)),rejected,checks,recovered,reclassifiedDoors};
+ return {windows:kept,doors:doors.filter(d=>!reclassifiedDoors.includes(d)),rejected,checks,recovered,reclassifiedDoors,recovery};
 }

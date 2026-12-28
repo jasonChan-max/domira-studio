@@ -221,3 +221,43 @@ export function masonryBay(w,gray,doors){
  }
  return null;
 }
+
+// A sloping balcony pane and a light bay front can both lack usable
+// jambs. Trace three printed rails with two white gaps between them.
+// The outer two rails determine the glass depth, not the detector box.
+export function tracePrintedPane(box,gray){
+ if(!gray?.data)return null;
+ const h=box.w>=box.h,start=h?box.x:box.y,len=h?box.w:box.h;
+ const center=h?box.cy:box.cx,depth=h?box.h:box.w;
+ if(len<3*depth||depth<5)return null;
+ const at=(u,v)=>{
+  const x=h?u:v,y=h?v:u;
+  return x>=0&&y>=0&&x<gray.width&&y<gray.height?gray.data[y*gray.width+x]:undefined;
+ };
+ const points=[];
+ for(let i=1;i<20;i++){
+  const u=Math.floor(start+len*i/20);
+  search:for(let v=Math.floor(center-depth*.6);v<=center+depth*.6;v++){
+   const ink=at(u,v);
+   if(!(ink>70&&ink<230))continue;
+   for(let k=4;k<=Math.min(10,depth*.75);k++){
+    const a=at(u,v-k),b=at(u,v+k),gap=Math.floor(k/2);
+    if(!(a<230&&b<230&&at(u,v-gap)>239&&at(u,v+gap)>239))continue;
+    points.push({u:u+.5,v:v+.5,k});break search;
+   }
+  }
+ }
+ if(points.length<14)return null;
+ // Median pairwise slope resists outliers from labels on the balcony.
+ const median=a=>a.sort((a,b)=>a-b)[a.length>>1];
+ const slope=median(points.flatMap((p,i)=>points.slice(i+1).map(q=>(q.v-p.v)/(q.u-p.u))));
+ const intercept=median(points.map(p=>p.v-p.u*slope)),half=median(points.map(p=>p.k));
+ const line=u=>intercept+u*slope,y=line(start+len/2);
+ if(points.filter(p=>Math.abs(p.v-line(p.u))<2&&Math.abs(p.k-half)<2).length<14)return null;
+ const end=start+len;
+ if(Math.abs(slope)*len>half){
+  const point=(u,t)=>h?[u,line(u)+t]:[line(u)+t,u];
+  return {valid:true,oblique:[point(start,-half),point(end,-half),point(end,half),point(start,half)],railSamples:points.length};
+ }
+ return {valid:true,footprint:h?{x0:start,x1:end,y0:y-half,y1:y+half}:{y0:start,y1:end,x0:y-half,x1:y+half},railSamples:points.length};
+}

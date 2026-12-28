@@ -61,7 +61,7 @@ export function createHomeStudio({modal,setCleanup,createHome,notify}){
  const preview=()=>{
   if(!draft)return;
   const areas=draft.measurements;
-  hs('#floorplan-measurements').textContent=areas?'模型含牆輪廓 '+areas.footprint.toFixed(2)+' m² · 室內地板 '+areas.clear.toFixed(2)+' m²（扣除牆體與窗台）'+(draft.printedArea?' · 圖上面積讀值 '+draft.printedArea+' m²，請核對計算口徑。':''):'';
+  hs('#floorplan-measurements').textContent=areas?(draft.areaAudit?'房間多邊形合計 '+draft.areaAudit.shoelace.toFixed(2)+' m² · ':'')+'模型含牆輪廓 '+areas.footprint.toFixed(2)+' m² · 室內地板 '+areas.clear.toFixed(2)+' m²（扣除牆體與窗台）'+(draft.printedArea?' · 圖上面積讀值 '+draft.printedArea+' m²，請核對計算口徑。':''):'';
   if(areas&&draft.printedArea&&draft.calibration?.source==='ticks'){
    const delta=Math.abs(areas.footprint-draft.printedArea)/draft.printedArea;
    if(delta<.03&&Math.abs(areas.clear-draft.printedArea)>.06*draft.printedArea)

@@ -40,28 +40,39 @@ export function wallContoursFromMask(mask,width,height,{epsilon=1,orthogonalize=
   return validShape(candidate)?candidate:s;
  }):null;
  const baseline=slanted||(orthogonalize?orthogonalizeWallContours(filtered.contours,{maxDeviation:deviation}):filtered.contours);
- let result=baseline,fitApplied=false,fitFidelity=null;
- // 已经稀疏的轮廓不必再拟合一次，避免干净小户型为了省几个点而改变真实墙角。
- if(!diagonal&&mergeCollinear&&vertexCount(baseline)>120){
-  const fitted=mergeCollinearWallContours(filtered.contours,{maxJitter:Math.max(1,Math.min(6,thickness/2))});
-  const useDespike=vertexCount(baseline)>300;
-  const despiked=useDespike?removeShortDiagonals(fitted,{maxDiag:8,maxLossRatio:.02}).shapes:fitted;
-  const candidate=orthogonalize?orthogonalizeWallContours(despiked,{maxDeviation:deviation,maxLossRatio:.02}):despiked;
-  const before=wallMaskFidelity(baseline,mask,width,height),after=wallMaskFidelity(candidate,mask,width,height);
-  // 面积相等不代表覆盖相等；实际栅格覆盖也必须过线，才能替换原来的轮廓。
-  // 2026-12-07：去锯齿的 recall 会掉（R(1): 0.9325->0.9004），原门控 -0.01 过不去。
-  // 方案1（全局放宽到 -0.04）破坏了 R(2)/R(10) 回归测试，回退。
-  // 方案2：只对 useDespike（顶点数 > 300）的图放宽 recall 到 -0.04。
-  // 2026-12-07：precision 放宽到 -0.06 也只对去锯齿的图生效——否则 R(2) 会走一条
-  // 之前被拒的路径（顶点 104->136）。其他图维持原来的 -0.04。
-  const recallTol=useDespike?.04:.01,precisionTol=useDespike?.06:.04;
-  if(vertexCount(candidate)<vertexCount(baseline)&&after.recall>=before.recall-recallTol&&after.precision>=before.precision-precisionTol){result=candidate;fitApplied=true;}
-  fitFidelity={before,after};
+ const baselineVertices=vertexCount(baseline);
+ let result=baseline,fitApplied=false,fitFidelity=null,useDespike=false,removedDiagonals=0;
+ const attempts=[];
+ if(!diagonal&&mergeCollinear&&baselineVertices>120){
+  const before=wallMaskFidelity(baseline,mask,width,height);
+  const dense=baselineVertices>300;
+  const recallTol=dense?.04:.01,precisionTol=dense?.06:.04;
+  const jitter=Math.max(1,Math.min(6,thickness/2));
+  // Keep the fidelity budgets fixed across retries. If a repaired junction
+  // changes the fit, align long edges with the raster before reducing jitter.
+  for(const maxJitter of new Set([jitter,Math.max(1,jitter-.5)])){
+   const fitted=mergeCollinearWallContours(filtered.contours,{maxJitter});
+   useDespike=dense||attempts.length>0;
+   const trim=useDespike?removeShortDiagonals(fitted,{maxDiag:Math.min(8,thickness),maxLossRatio:dense?.02:.01}):{shapes:fitted,removed:0};
+   const fit=orthogonalize?orthogonalizeWallContours(trim.shapes,{maxDeviation:deviation,maxLossRatio:.02}):trim.shapes;
+   for(const align of (useDespike||maxJitter===1?[false,true]:[false])){
+    const candidate=align?alignWallEdges(fit,mask,width,height):fit;
+    const after=wallMaskFidelity(candidate,mask,width,height),vertices=vertexCount(candidate);
+    fitFidelity={before,after};
+    const accepted=vertices<baselineVertices&&after.recall>=before.recall-recallTol&&after.precision>=before.precision-precisionTol;
+    attempts.push({maxJitter,align,vertices,useDespike,removed:trim.removed,after,accepted});
+    if(accepted){result=candidate;fitApplied=true;removedDiagonals=trim.removed;break;}
+   }
+   if(fitApplied)break;
+  }
  }
- Object.defineProperty(result,'diagnostics',{value:{medianThickness:thickness,areaThreshold:thickness*thickness,removed:filtered.removed,filledHoles:filtered.filledHoles,mergeCollinear,fitApplied,baselineVertices:vertexCount(baseline),fitFidelity}});
- // 2026-12-07：把去锯齿的判定依据挂到结果上（可枚举），probe 才能读到。
- result.baselineVertices=vertexCount(baseline);
- result.despikeApplied=typeof useDespike!=='undefined'?useDespike:null;
+ if(!fitFidelity){
+  const before=wallMaskFidelity(baseline,mask,width,height);
+  fitFidelity={before,after:before};
+ }
+ Object.defineProperty(result,'diagnostics',{value:{medianThickness:thickness,areaThreshold:thickness*thickness,removed:filtered.removed,filledHoles:filtered.filledHoles,mergeCollinear,fitApplied,baselineVertices,fitFidelity,useDespike,removedDiagonals,attempts}});
+ result.baselineVertices=baselineVertices;
+ result.despikeApplied=removedDiagonals>0;
  return result;
 }
 
@@ -157,6 +168,38 @@ export function filterSmallWallContours(source,thickness){
   return [{...s,holes}];
  });
  return {contours,removed,filledHoles};
+}
+
+// Outer rings have positive signed area, holes negative. On both, the
+// material is to the left of each directed edge in numeric coordinates.
+function alignWallEdges(shapes,mask,width,height){
+ return shapes.map(source=>{
+  let shape=source;
+  for(const [index,ring] of shapeRings(source).entries()){
+   const points=ring.map(p=>[...p]);
+   for(let i=0;i<ring.length;i++){
+    const next=(i+1)%ring.length,a=ring[i],b=ring[next];
+    const axis=a[0]===b[0]?1:0,cross=1-axis;
+    if(a[cross]!==b[cross]||Math.abs(a[axis]-b[axis])<10)continue;
+    const inward=Math.sign(b[axis]-a[axis])*(axis?-1:1);
+    const start=Math.ceil(Math.min(a[axis],b[axis]))+1,end=Math.floor(Math.max(a[axis],b[axis]))-1;
+    const edge=Math.ceil(a[cross]-.5);
+    for(const direction of [-1,1]){
+     const v=edge+(direction<0?-1:0);
+     if(v<0||v>=(axis?width:height))continue;
+     let hits=0;
+     for(let u=start;u<end;u++)if(mask[axis?u*width+v:v*width+u]===1)hits++;
+     const gain=direction===inward?end-start-hits:hits;
+     if(gain<.75*(end-start))continue;
+     points[i][cross]=points[next][cross]=edge+direction;
+     break;
+    }
+   }
+   const candidate=replaceRing(shape,index,cleanRing(points));
+   if(validShape(candidate))shape=candidate;
+  }
+  return {...shape,areaPixels:shapeArea(shape)};
+ });
 }
 
 export function wallMaskFidelity(shapes,mask,width,height){

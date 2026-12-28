@@ -1,6 +1,6 @@
 import {wallLinesFromMask,wallBlocksFromMask} from './wall-onnx.js';
 import {roomsFromMask} from './room-polygon.js';
-import {wallContoursFromMask,smoothDiagonalRing} from './wall-contours.js';
+import {wallContoursFromMask,smoothDiagonalRing,pointInRing} from './wall-contours.js';
 import {selectOpenings,classifyOpenings,openingsToHome,doorsToHome,filterDoorsByMaskClass} from './opening-detection.js';
 import {measureHome} from './plan-area.js';
 import {roomsFromPolygons} from './home-domain.js';
@@ -43,6 +43,10 @@ export function geometryFromSegmentation(result,boxes,options={}){
   blocks:measuredBlocks,recoverFromSegmentation:openings.windowSource==='yolo',
   windowEvidence:result.windowEvidence,accessDoors:solidDoors,imageGray:options.imageGray
  });
+ const discard=(box,reason)=>{
+  supported.rejected.push({box,reason,valid:false,stage:'conflict'});
+  return false;
+ };
  // Keep exterior entries unless both the scan and the second classifier
  // contradict a swing. Don't let a recovered window also get a door leaf.
  const panes=[];
@@ -55,10 +59,12 @@ export function geometryFromSegmentation(result,boxes,options={}){
  const overlapsPane=(a,b)=>Math.abs(a.cx-b.cx)<.5*Math.max(a.w,b.w)&&Math.abs(a.cy-b.cy)<.5*Math.max(a.h,b.h);
  for(const pane of panes){
   const conflicts=solidDoors.filter(b=>overlapsPane(b,pane));
-  if(conflicts.some(b=>b.originalClass==='door'&&b.score>=.35))continue;
+  if(conflicts.some(b=>b.originalClass==='door'&&b.score>=.35)){
+   discard(pane,'與高置信度門框重疊');continue;
+  }
   supported.reclassifiedDoors.push(...conflicts);
   solidDoors=solidDoors.filter(b=>!conflicts.includes(b));
-  supported.windows=supported.windows.filter(b=>b.wallSupport?.bay||!overlapsPane(b,pane));
+  supported.windows=supported.windows.filter(b=>b.wallSupport?.bay||!overlapsPane(b,pane)||discard(b,'已由原圖玻璃帶取代'));
   supported.windows.push(pane);
  }
  const bays=diagonal&&frame?inclinedBays(result.windowEvidence||result.mask,width,height,boxes||[],supported.windows,solidDoors,rawContours.diagnostics.medianThickness):[];
@@ -82,8 +88,9 @@ export function geometryFromSegmentation(result,boxes,options={}){
  if(frame&&!diagonal&&result.windowEvidence){
   const projections=projectedWindows(result.windowEvidence,width,height,blocks,rawContours.diagnostics.medianThickness,options.imageGray,supported.windows);
   for(const p of projections){
-   if(solidDoors.some(d=>overlapsPane(d,p))||supported.windows.some(b=>b.wallSupport?.bay&&overlapsPane(b,p)))continue;
-   supported.windows=supported.windows.filter(w=>!overlapsPane(w,p));
+   if(solidDoors.some(d=>overlapsPane(d,p))){discard(p,'凸窗與門框重疊');continue;}
+   if(supported.windows.some(b=>b.wallSupport?.bay&&overlapsPane(b,p))){discard(p,'已有凸窗');continue;}
+   supported.windows=supported.windows.filter(w=>!overlapsPane(w,p)||discard(w,'已由凸窗取代'));
    supported.windows.push(p);
    for(const {x0,x1,y0,y1} of p.wallSupport.sides){
     contours.push({outer:[[x0,y0],[x1,y0],[x1,y1],[x0,y1]],holes:[]});
@@ -97,12 +104,13 @@ export function geometryFromSegmentation(result,boxes,options={}){
  if(!diagonal&&result.windowEvidence){
   const samePane=(a,b)=>Math.abs(a.cx-b.cx)<.46*(a.w+b.w)&&Math.abs(a.cy-b.cy)<.46*(a.h+b.h);
   for(const p of facadeGlass(mask,options.imageGray,width,height,frame)){
-   if(solidDoors.some(d=>samePane(d,p))||supported.windows.some(w=>samePane(w,p)))continue;
+   if(solidDoors.some(d=>samePane(d,p))){discard(p,'玻璃帶與門框重疊');continue;}
+   if(supported.windows.some(w=>samePane(w,p))){discard(p,'玻璃帶已有對應窗框');continue;}
    supported.windows.push(p);supported.recovered.push(p);
   }
   supported.windows=supported.windows.filter((p,i,all)=>!all.slice(0,i).some(w=>
    !w.wallSupport?.bay&&!p.wallSupport?.bay&&Math.abs(w.cx-p.cx)<.25*Math.min(w.w,p.w)&&
-   Math.abs(w.cy-p.cy)<.25*Math.min(w.h,p.h)));
+   Math.abs(w.cy-p.cy)<.25*Math.min(w.h,p.h))||discard(p,'同一位置的重複窗框'));
  }
  const bayRoots=[];
  if(!diagonal)for(const w of supported.windows){
@@ -129,16 +137,32 @@ export function geometryFromSegmentation(result,boxes,options={}){
  // A long narrow strip between the facade and the dimension line can
  // survive as floor. Reject only fragments thinner on average than a wall
  // and with an elongated, mostly empty bounding box.
- const excludedStrips=[];
+ const excludedStrips=[],outsidePaper=[];
+ // A dimension chain may trap a white L-shaped strip between the facade
+ // and the frame. Require sparse geometry AND blank original floor pixels.
+ const gray=options.imageGray?.data;
  for(let i=polygons.length-1;i>=0&&polygons.length>1;i--){
   const p=polygons[i],[x,y,r,b]=p.bbox,w=r-x,h=b-y,span=Math.max(w,h);
+  if(gray&&frame&&p.area<w*h*.45&&
+     (x<=frame.x+2||y<=frame.y+2||r>=frame.x+frame.w-2||b>=frame.y+frame.h-2)){
+   let n=0,paper=0;
+   for(let v=Math.ceil(y)+2;v<b;v+=4)for(let u=Math.ceil(x)+2;u<r;u+=4){
+    const k=v*width+u;
+    if(mask[k]!==0||!pointInRing([u,v],p.polygon))continue;
+    n++;if(gray[k]>=249)paper++;
+   }
+   if(n>=30&&paper/n>.75){
+    outsidePaper.push({bbox:p.bbox,blankRatio:paper/n,reason:'外框邊緣的稀疏空白尺寸帶'});
+    polygons.splice(i,1);continue;
+   }
+  }
   if(span>6*Math.min(w,h)&&p.area<w*h*.6&&p.pixels/span<rawContours.diagnostics.medianThickness){
    excludedStrips.push(p.bbox);polygons.splice(i,1);
   }
  }
  if(diagonal)for(const p of polygons)p.polygon=smoothDiagonalRing(p.polygon,rawContours.diagnostics.medianThickness);
  return {...openings,doors:solidDoors,windows:supported.windows,windowSource:supported.recovered.length?'yolo+segmentation':openings.windowSource,polygons,lines:{...lines,blocks,contours},frame,segWidth:width,segHeight:height,
-  selection:{repairs,rejectedFloorBoxes:doorGeometry.rejected,openingClassification:classified.checks,contours:{raw:rawContours.length,kept:contours.length,rejected:selection.removed,orthogonalize:options.orthogonalize!==false,postprocessing:rawContours.diagnostics},rooms:{excludedStrips,candidates:roomCandidates.length,insideHouse:inside.length,merged:merged.merged,bayFloorChanges:bayFloors.changes},windows:{raw:openings.windows.length,kept:supported.windows.length,checks:supported.checks,rejected:supported.rejected,recovered:supported.recovered,reclassifiedDoors:supported.reclassifiedDoors},maskClassDoors:{raw:classified.doors.length,kept:solidDoors.length,rejected:doorClass.rejected}}};
+  selection:{repairs,rejectedFloorBoxes:doorGeometry.rejected,openingClassification:classified.checks,contours:{raw:rawContours.length,kept:contours.length,rejected:selection.removed,orthogonalize:options.orthogonalize!==false,postprocessing:rawContours.diagnostics},rooms:{excludedStrips,outsidePaper,candidates:roomCandidates.length,insideHouse:inside.length,merged:merged.merged,bayFloorChanges:bayFloors.changes},windows:{recovery:supported.recovery,raw:openings.windows.length,kept:supported.windows.length,checks:supported.checks,rejected:supported.rejected,recovered:supported.recovered,reclassifiedDoors:supported.reclassifiedDoors},maskClassDoors:{raw:classified.doors.length,kept:solidDoors.length,rejected:doorClass.rejected}}};
 }
 
 export function homeFromRecognition(result,width,depth,options={}){

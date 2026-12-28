@@ -53,3 +53,13 @@ for(const [name,rooms,windows] of [['r2',8,12],['46',4,6],['r10',13,13]])test(na
  }
  auditWindows(home,buildHomeGeometry(home,false));
 });
+
+test('Frozen R10 wall evidence vetoes five corner fragments with an explicit reason',()=>{
+ const data=load('r10');
+ const recognized=geometryFromSegmentation({...data,windowEvidence:data.mask},data.boxes,{imageGray:imageGray('r10')});
+ const recovery=recognized.selection.windows.recovery;
+ const solid=recovery.filter(r=>r.code==='solid-wall');
+ assert.equal(solid.length,5);
+ assert.ok(solid.every(r=>Math.min(r.box.w,r.box.h)<=2&&r.reason.includes('實牆')));
+ assert.ok(recovery.every(r=>r.valid||r.reason));
+});

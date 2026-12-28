@@ -8,7 +8,7 @@ async function main(){
  if(!input||!fs.existsSync(input))throw Error('用法：node tools/probe-3d.cjs <原图>');
  const chrome=['C:/Program Files/Google/Chrome/Application/chrome.exe','C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'].find(fs.existsSync);if(!chrome)throw Error('未找到 Chrome/Edge');
  fs.mkdirSync(out,{recursive:true});fs.copyFileSync(input,staged);
- const proc=spawn(chrome,['--headless=new','--disable-gpu','--no-sandbox','--enable-unsafe-swiftshader',`--remote-debugging-port=${port}`,`--user-data-dir=${path.join(os.tmpdir(),'domira-wall-repair-probe')}`,'about:blank'],{stdio:'ignore',windowsHide:true});let ws;
+ const proc=spawn(chrome,['--headless=new','--disable-gpu','--enable-unsafe-swiftshader',`--remote-debugging-port=${port}`,`--user-data-dir=${path.join(os.tmpdir(),'domira-wall-repair-probe')}`,'about:blank'],{stdio:'ignore',windowsHide:true});let ws;
  try{
   let page;for(let i=0;i<80;i++){try{page=(await(await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find(t=>t.type==='page');}catch{}if(page)break;await pause(250);}if(!page)throw Error('浏览器启动失败');
   ws=new WebSocket(page.webSocketDebuggerUrl);await new Promise((r,j)=>{ws.addEventListener('open',r,{once:true});ws.addEventListener('error',j,{once:true});});let serial=0;const pending=new Map();
@@ -75,6 +75,13 @@ async function probeInBrowser(baselineURL,exportData=false,knownWidth=10){
  const {windowPanels,rectangleRing}=await import('/bay-window.js'),{default:clipping}=await import('/vendor/polygon-clipping.js');
  const auditPanel=p=>{
   const f=p.wallFootprint,hits=(meshes,y,offset)=>{
+   if(p.oblique){
+    const [a,b,c,d]=p.oblique;
+    const x=(a[0]+b[0]+c[0]+d[0])/4+(b[0]-a[0])*offset,z=(a[1]+b[1]+c[1]+d[1])/4+(b[1]-a[1])*offset;
+    const axis=new THREE.Vector3(d[0]-a[0],0,d[1]-a[1]),radius=axis.length()/2+.05;
+    const origin=new THREE.Vector3(x,y,z).addScaledVector(axis.normalize(),-radius);
+    return new THREE.Raycaster(origin,axis,0,2*radius).intersectObjects(meshes).length>0;
+   }
    const along=p.horizontal?p.x+p.w*offset:p.z+p.d*offset;
    const origin=p.horizontal?new THREE.Vector3(along,y,f.y0-.05):new THREE.Vector3(f.x0-.05,y,along),direction=p.horizontal?new THREE.Vector3(0,0,1):new THREE.Vector3(1,0,0),far=(p.horizontal?f.y1-f.y0:f.x1-f.x0)+.1;
    return new THREE.Raycaster(origin,direction,0,far).intersectObjects(meshes).length>0;
@@ -83,9 +90,13 @@ async function probeInBrowser(baselineURL,exportData=false,knownWidth=10){
  };
  const windowAudit=home.windows.map((w,index)=>{
   const f=w.wallFootprint,support=recognized.windows[index].wallSupport;
+  if(w.oblique){
+   const samples=auditPanel(w);
+   return {index,kind:'oblique',oblique:w.oblique,samples,valid:!!support?.valid&&samples.every(s=>s.lowerWall&&s.openingClear&&s.upperWall&&s.glassPresent)};
+  }
   if(!f)return {index,valid:false,reason:'缺少经过墙体支持验证的洞口'};
   const samples=auditPanel(w),panels=windowPanels(w).map(p=>({horizontal:p.horizontal,wallFootprint:p.wallFootprint,samples:auditPanel(p)}));
-  const onExteriorWall=!!support?.valid&&support.endA&&support.endB;
+  const onExteriorWall=!!support?.valid&&!!((support.endA&&support.endB)||support.railSamples||support.mullionSamples||support.votes||support.sides);
   const glassLength=w.horizontal?w.w:w.d,footprintLength=w.horizontal?f.x1-f.x0:f.y1-f.y0;
   const centerDelta=w.horizontal?(f.x0+f.x1)/2-w.x:(f.y0+f.y1)/2-w.z;
   return {index,x:w.x,z:w.z,onExteriorWall,kind:w.bay?'bay':'flat',wallFootprint:f,glassLength,footprintLength,alongLengthDelta:footprintLength-glassLength,alongCenterDelta:centerDelta,samples,panels,valid:onExteriorWall&&panels.every(p=>p.samples.every(s=>s.lowerWall&&s.openingClear&&s.upperWall&&s.glassPresent))};
@@ -110,11 +121,13 @@ async function probeInBrowser(baselineURL,exportData=false,knownWidth=10){
  const studio=createHomeStudio({modal:(title,content)=>{modal.querySelector('#modal-body').innerHTML=content;if(!modal.open)modal.showModal();},setCleanup:()=>{},createHome:(name,home)=>{created=JSON.parse(JSON.stringify(home));},notify:()=>{}});
  await studio.open();
  const file=new File([await(await fetch('/__probe3d-input.jpg')).blob()],'probe.jpg',{type:'image/jpeg'}),transfer=new DataTransfer();transfer.items.add(file);
+ const uploadStart=performance.now();
  const input=document.querySelector('#floorplan-file');input.files=transfer.files;await input.onchange({target:input});
  document.querySelector('#floorplan-known-width').value=String(knownWidth);
  await document.querySelector('#floorplan-model-only').onclick();
  const svgWindowCount=document.querySelectorAll('#floorplan-preview [data-opening="window"]').length;
  document.querySelector('#floorplan-confirm').checked=true;document.querySelector('#floorplan-build').onclick();
+ const uploadToBuildMs=performance.now()-uploadStart;
  const initialBuildError=document.querySelector('#floorplan-error').textContent;
  const initialRooms=created?.rooms.length,initialWidth=created?.width;
  const newWidth=document.querySelector('#home-width');newWidth.value='12';newWidth.onchange();
@@ -131,6 +144,10 @@ async function probeInBrowser(baselineURL,exportData=false,knownWidth=10){
  studio.stop();
  const metrics=(build,render)=>({buildMs:build.ms,buildSamples:build.samples,frameMs:render.ms,frameSamples:render.samples,meshCount:count(build.geometry,o=>o.isMesh),wallMeshes:count(build.geometry,o=>o.userData.wall),drawCalls:render.drawCalls,triangles:render.triangles});
  const stepStats=rings=>{const lens=[];for(const ring of rings){const n=ring.length;for(let i=0;i<n;i++){const a=ring[i],b=ring[(i+1)%n],l=Math.hypot(b[0]-a[0],b[1]-a[1]);lens.push(l);}}const sorted=[...lens].sort((x,y)=>x-y),under8=lens.filter(l=>l<8).length;return {edges:lens.length,under3:lens.filter(l=>l<3).length,under6:lens.filter(l=>l<6).length,under8,under8Ratio:under8/lens.length,under10:lens.filter(l=>l<10).length,min:sorted[0],median:median(sorted),max:sorted.at(-1)};};
- return {roomAreaTotal,arcDebug,imgSize:[seg.width,seg.height],segMs,rooms:home.rooms.length,roomAudit,doors:home.doors.length,doorAudit,doorDetections:boxes.filter(b=>b.cls==='door'),homeDoors:home.doors,windowsRaw:boxes.filter(b=>b.cls==='window'),windows:home.windows.length,windowMeshCount,windowAudit,windowsAllValid,bayWindows,bayFloorAudit,noExposedBayFloors,edges:stepStats(contours.flatMap(c=>[c.outer,...c.holes])),contoursRaw:contours.map(c=>({outer:c.outer,holes:c.holes})),selection:home.selection,homeBlocks:home.walls.blocks.length,homeContours:contours.length,holes:contours.reduce((s,c)=>s+c.holes.length,0),vertices:contours.reduce((s,c)=>s+c.outer.length+c.holes.reduce((a,h)=>a+h.length,0),0),orthogonalization:{enabled:true,originalVertices:original.lines.contours.reduce((s,c)=>s+c.outer.length+c.holes.reduce((a,h)=>a+h.length,0),0),originalArea:original.lines.contours.reduce((s,c)=>s+Math.abs(signedArea(c.outer))-c.holes.reduce((n,h)=>n+Math.abs(signedArea(h)),0),0)},geometryMs,contourArea:contours.reduce((sum,s)=>sum+Math.abs(signedArea(s.outer))-s.holes.reduce((n,h)=>n+Math.abs(signedArea(h)),0),0),maskFidelity:{precision:tp/(tp+fp),recall:tp/(tp+fn),extraPixels:fp,missedPixels:fn},thickness:{min:thickness[0],median:median(thickness),max:thickness.at(-1)},current:metrics(current,currentRender),baseline:baseline?metrics(baseline,baselineRender):null,uiFlow,images,svg};
+ const post=home.selection.contours.postprocessing;
+ const {fitApplied,baselineVertices,useDespike,removedDiagonals,fitFidelity}=post;
+ return {roomAreaTotal,roomAreaBasis:'sum of room clear areas',planAreaTotal:home.areaAudit?.shoelace,
+  areaAudit:home.areaAudit,windowSource:home.windowSource,uploadToBuildMs,
+  fitApplied,baselineVertices,useDespike,removedDiagonals,fitFidelity,arcDebug,imgSize:[seg.width,seg.height],segMs,rooms:home.rooms.length,roomAudit,doors:home.doors.length,doorAudit,doorDetections:boxes.filter(b=>b.cls==='door'),homeDoors:home.doors,windowsRaw:boxes.filter(b=>b.cls==='window'),windows:home.windows.length,windowMeshCount,windowAudit,windowsAllValid,bayWindows,bayFloorAudit,noExposedBayFloors,edges:stepStats(contours.flatMap(c=>[c.outer,...c.holes])),contoursRaw:contours.map(c=>({outer:c.outer,holes:c.holes})),selection:home.selection,homeBlocks:home.walls.blocks.length,homeContours:contours.length,holes:contours.reduce((s,c)=>s+c.holes.length,0),vertices:contours.reduce((s,c)=>s+c.outer.length+c.holes.reduce((a,h)=>a+h.length,0),0),orthogonalization:{enabled:true,originalVertices:original.lines.contours.reduce((s,c)=>s+c.outer.length+c.holes.reduce((a,h)=>a+h.length,0),0),originalArea:original.lines.contours.reduce((s,c)=>s+Math.abs(signedArea(c.outer))-c.holes.reduce((n,h)=>n+Math.abs(signedArea(h)),0),0)},geometryMs,contourArea:contours.reduce((sum,s)=>sum+Math.abs(signedArea(s.outer))-s.holes.reduce((n,h)=>n+Math.abs(signedArea(h)),0),0),maskFidelity:{precision:tp/(tp+fp),recall:tp/(tp+fn),extraPixels:fp,missedPixels:fn},thickness:{min:thickness[0],median:median(thickness),max:thickness.at(-1)},current:metrics(current,currentRender),baseline:baseline?metrics(baseline,baselineRender):null,uiFlow,images,svg};
 }
 main().catch(error=>{console.error(error);process.exitCode=1;});
