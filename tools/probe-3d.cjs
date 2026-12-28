@@ -73,21 +73,31 @@ async function probeInBrowser(baselineURL,exportData=false,knownWidth=10){
  const solidWalls=current.geometry.children.filter(m=>m.userData.wall);
  const glassMeshes=current.geometry.children.filter(m=>m.userData.window);
  const {windowPanels,rectangleRing}=await import('/bay-window.js'),{default:clipping}=await import('/vendor/polygon-clipping.js');
- const auditPanel=p=>{
+ const auditPanel=(p,margin=.05)=>{
   const f=p.wallFootprint,hits=(meshes,y,offset)=>{
    if(p.oblique){
     const [a,b,c,d]=p.oblique;
     const x=(a[0]+b[0]+c[0]+d[0])/4+(b[0]-a[0])*offset,z=(a[1]+b[1]+c[1]+d[1])/4+(b[1]-a[1])*offset;
-    const axis=new THREE.Vector3(d[0]-a[0],0,d[1]-a[1]),radius=axis.length()/2+.05;
+    const axis=new THREE.Vector3(d[0]-a[0],0,d[1]-a[1]),radius=axis.length()/2+margin;
     const origin=new THREE.Vector3(x,y,z).addScaledVector(axis.normalize(),-radius);
     return new THREE.Raycaster(origin,axis,0,2*radius).intersectObjects(meshes).length>0;
    }
    const along=p.horizontal?p.x+p.w*offset:p.z+p.d*offset;
-   const origin=p.horizontal?new THREE.Vector3(along,y,f.y0-.05):new THREE.Vector3(f.x0-.05,y,along),direction=p.horizontal?new THREE.Vector3(0,0,1):new THREE.Vector3(1,0,0),far=(p.horizontal?f.y1-f.y0:f.x1-f.x0)+.1;
+   const origin=p.horizontal?new THREE.Vector3(along,y,f.y0-margin):new THREE.Vector3(f.x0-margin,y,along),direction=p.horizontal?new THREE.Vector3(0,0,1):new THREE.Vector3(1,0,0),far=(p.horizontal?f.y1-f.y0:f.x1-f.x0)+2*margin;
    return new THREE.Raycaster(origin,direction,0,far).intersectObjects(meshes).length>0;
   };
   return [-.25,0,.25].map(offset=>({offset,lowerWall:hits(solidWalls,.4,offset),openingClear:!hits(solidWalls,1.5,offset),upperWall:hits(solidWalls,2.4,offset),glassPresent:hits(glassMeshes,1.5,offset)}));
  };
+ doorAudit.doubleLeaves=doorMeshes.filter(m=>m.userData.doubleLeaf).length;
+ doorAudit.lintels=home.doors.map((d,index)=>{
+  const wallFootprint=d.wallFootprint||{x0:d.x-d.w/2,x1:d.x+d.w/2,y0:d.z-d.d/2,y1:d.z+d.d/2};
+  // Match audit-home-mesh's 1 cm door clearance. Retain the wider
+  // window probe separately so adjacent geometry stays visible.
+  const nearby=auditPanel({...d,wallFootprint});
+  const samples=auditPanel({...d,wallFootprint},.01).map(({offset,upperWall,openingClear},i)=>
+   ({offset,upperWall,openingClear,wallWithin5cm:!nearby[i].openingClear}));
+  return {index,samples,valid:samples.every(s=>s.upperWall&&s.openingClear)};
+ });
  const windowAudit=home.windows.map((w,index)=>{
   const f=w.wallFootprint,support=recognized.windows[index].wallSupport;
   if(w.oblique){
@@ -129,6 +139,7 @@ async function probeInBrowser(baselineURL,exportData=false,knownWidth=10){
  document.querySelector('#floorplan-confirm').checked=true;document.querySelector('#floorplan-build').onclick();
  const uploadToBuildMs=performance.now()-uploadStart;
  const initialBuildError=document.querySelector('#floorplan-error').textContent;
+ const drawingAudit=created?.drawingAudit,measurementsText=document.querySelector('#floorplan-measurements').textContent;
  const initialRooms=created?.rooms.length,initialWidth=created?.width;
  const newWidth=document.querySelector('#home-width');newWidth.value='12';newWidth.onchange();
  document.querySelector('#floorplan-build').onclick();
@@ -140,7 +151,7 @@ async function probeInBrowser(baselineURL,exportData=false,knownWidth=10){
  if(!created)throw Error('页面建房失败：'+document.querySelector('#floorplan-error').textContent+' '+document.querySelector('#floorplan-model-status').textContent+' '+JSON.stringify(Array.from(document.querySelectorAll('[data-home-field]')).map(e=>({room:e.dataset.roomIndex,key:e.dataset.homeField,value:e.value}))));
  if(Math.abs(created.width-12)>1e-6)throw Error('页面长宽修改没有保存');
  if(created.rooms.length!==home.rooms.length)throw Error('原始图与上传后的房间数量不一致');
- const uiFlow={initialBuildError,resizedBuildError,initialRooms,initialWidth,reviewedRooms,doors:created.doors.length,rooms:created.rooms.length,windows:created.windows.length,windowSource:created.windowSource,svgWindowCount,windowsMatchData:created.windows.length===home.windows.length,svgWindowsMatchData:svgWindowCount===created.windows.length,savedContours:created.walls.contours.length,savedWidth:created.width,savedBayWindows:created.windows.filter(w=>w.bay).map(w=>({x:w.x,z:w.z,panels:w.bay.panels,seatFootprint:w.bay.seatFootprint}))};
+ const uiFlow={drawingAudit,measurementsText,initialBuildError,resizedBuildError,initialRooms,initialWidth,reviewedRooms,doors:created.doors.length,rooms:created.rooms.length,windows:created.windows.length,windowSource:created.windowSource,svgWindowCount,windowsMatchData:created.windows.length===home.windows.length,svgWindowsMatchData:svgWindowCount===created.windows.length,savedContours:created.walls.contours.length,savedWidth:created.width,savedBayWindows:created.windows.filter(w=>w.bay).map(w=>({x:w.x,z:w.z,panels:w.bay.panels,seatFootprint:w.bay.seatFootprint}))};
  studio.stop();
  const metrics=(build,render)=>({buildMs:build.ms,buildSamples:build.samples,frameMs:render.ms,frameSamples:render.samples,meshCount:count(build.geometry,o=>o.isMesh),wallMeshes:count(build.geometry,o=>o.userData.wall),drawCalls:render.drawCalls,triangles:render.triangles});
  const stepStats=rings=>{const lens=[];for(const ring of rings){const n=ring.length;for(let i=0;i<n;i++){const a=ring[i],b=ring[(i+1)%n],l=Math.hypot(b[0]-a[0],b[1]-a[1]);lens.push(l);}}const sorted=[...lens].sort((x,y)=>x-y),under8=lens.filter(l=>l<8).length;return {edges:lens.length,under3:lens.filter(l=>l<3).length,under6:lens.filter(l=>l<6).length,under8,under8Ratio:under8/lens.length,under10:lens.filter(l=>l<10).length,min:sorted[0],median:median(sorted),max:sorted.at(-1)};};

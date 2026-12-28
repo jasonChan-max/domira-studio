@@ -47,7 +47,7 @@ import {API_BASE} from './api-config.js';
 import {HOME_KINDS,HOME_COLORS,homeFromAnalysis,validateHome,homePlanSVG,readPlanDimensions} from './home-domain.js';
 import {calibratePlan} from './plan-calibration.js';
 import {detectStairs} from './plan-stairs.js';
-import {measureHome} from './plan-area.js';
+import {measureHome,compareDrawing} from './plan-area.js';
 import {readPlanNumbers,estimateScale} from './plan-ocr.js';
 import {imageToPixels,detectWalls,snapRoomsToWalls} from './wall-detect.js';
 import {loadWallModel,segmentWalls} from './wall-onnx.js';
@@ -62,10 +62,14 @@ export function createHomeStudio({modal,setCleanup,createHome,notify}){
   if(!draft)return;
   const areas=draft.measurements;
   hs('#floorplan-measurements').textContent=areas?(draft.areaAudit?'房間多邊形合計 '+draft.areaAudit.shoelace.toFixed(2)+' m² · ':'')+'模型含牆輪廓 '+areas.footprint.toFixed(2)+' m² · 室內地板 '+areas.clear.toFixed(2)+' m²（扣除牆體與窗台）'+(draft.printedArea?' · 圖上面積讀值 '+draft.printedArea+' m²，請核對計算口徑。':''):'';
-  if(areas&&draft.printedArea&&draft.calibration?.source==='ticks'){
-   const delta=Math.abs(areas.footprint-draft.printedArea)/draft.printedArea;
-   if(delta<.03&&Math.abs(areas.clear-draft.printedArea)>.06*draft.printedArea)
-    hs('#floorplan-measurements').textContent+=' 圖上數值較接近含牆輪廓。模型內牆、外牆及窗台共佔 '+(areas.footprint-areas.clear).toFixed(2)+' m²，保留尺寸線比例。';
+  const ref=draft.drawingAudit;
+  if(areas&&ref){
+   const mismatch=Math.abs(draft.width-ref.width)>.001||Math.abs(draft.depth-ref.depth)>.001;
+   hs('#floorplan-measurements').textContent+=' 原圖尺寸線 '+ref.width+' × '+ref.depth+' m'+
+    (mismatch?'（目前模型 '+draft.width+' × '+draft.depth+' m，保留所填尺寸）':'')+
+    (ref.outline?' · 原圖外輪廓估算 '+ref.outline.toFixed(2)+' m²':'')+
+    (mismatch?' · 按尺寸線換算，模型含牆 '+ref.footprint.toFixed(2)+' m²，室內地板 '+ref.clear.toFixed(2)+' m²':'')+
+    (ref.nearOutline?'。圖上讀值較接近外輪廓，未用作室內地板面積。':'');
   }
   const controls=hs('#floorplan-stairs');
   controls.replaceChildren();
@@ -302,7 +306,7 @@ async function snapWithWalls(data, upload){
  hs('#floorplan-file').onchange=async event=>{const file=event.target.files?.[0];if(!file)return;const uploadTicket=++uploadEpoch;image=null;enable();hs('#floorplan-source').hidden=true;hs('#floorplan-wall-upload').hidden=true;hs('#floorplan-wall-status').textContent='';try{if(!['image/jpeg','image/png','image/webp'].includes(file.type)||file.size>8000000)throw new Error('請選擇 8 MB 以內的 JPG、PNG 或 WebP 圖片；PDF 請先匯出為圖片。');const bitmap=await createImageBitmap(file);if(!bitmap.width||bitmap.width*bitmap.height>80000000){bitmap.close();throw new Error('圖紙解析度過大，請先縮小或裁切。');}const factor=Math.min(1,1200/Math.max(bitmap.width,bitmap.height)),canvas=document.createElement('canvas');canvas.width=Math.round(bitmap.width*factor);canvas.height=Math.round(bitmap.height*factor);const context=canvas.getContext('2d');context.fillStyle='#fff';context.fillRect(0,0,canvas.width,canvas.height);context.drawImage(bitmap,0,0,canvas.width,canvas.height);bitmap.close();let data=canvas.toDataURL('image/png');if(data.length>1850000)data=canvas.toDataURL('image/jpeg',.92);if(data.length>1850000)data=canvas.toDataURL('image/jpeg',.75);if(data.length>1850000)throw new Error('壓縮後圖紙仍過大，請先裁切。');if(!live||ticket!==sequence||uploadTicket!==uploadEpoch)return;image={data,width:canvas.width,height:canvas.height,canvas};for(const id of ['#floorplan-wall-upload','#floorplan-wall-review']){hs(id).hidden=true;hs(id).open=false;hs(id).querySelector('img').removeAttribute('src');}hs('#floorplan-wall-status').textContent='正在辨識牆體…';const upload=image;
 // 存 promise 不只存結果：使用者可能在模型 24 MB 還在載入時就按「AI 分析」，
 // 那時 wallResult 還是 undefined，snapWithWalls 會退回閾值法而拿不到 mask（多邊形就沒了）。
-if(!hs('#floorplan-known-width').value)upload.ocrPromise=readPlanNumbers(upload.canvas).catch(()=>({}));
+upload.ocrPromise=readPlanNumbers(upload.canvas).catch(()=>({}));
 upload.wallPromise=detectImageWalls(upload,ticket).then(result=>{upload.wallResult=result;return result;}).catch(()=>null);hs('#floorplan-image').src=data;hs('#floorplan-file-name').textContent=file.name;hs('#floorplan-source').hidden=false;hs('#floorplan-error').textContent='';enable();}catch(error){if(live&&ticket===sequence&&uploadTicket===uploadEpoch){hs('#floorplan-error').textContent=error.message;image=null;enable();}}};
  hs('#floorplan-analyze').onclick=async()=>{
   if(busy||!image||!hs('#floorplan-consent').checked)return;
@@ -372,16 +376,17 @@ upload.wallPromise=detectImageWalls(upload,ticket).then(result=>{upload.wallResu
     const totalPixelArea=predicted.polygons.reduce((sum,p)=>sum+(Number(p.area)||0),0);
     const frameSpanPx=Math.max(bw,bh);
     let mpp=0,scaleSource='',calibration=null,printedArea=null;
+    st.textContent='正在核對圖上標註…';
+    const ocr=await Promise.race([image.ocrPromise??{},new Promise(resolve=>setTimeout(()=>resolve({}),1500))]);
+    if(!live||ticket!==sequence)return;
+    const ticks=calibratePlan(predicted,ocr);
+    const totals=(ocr.words||[]).filter(w=>fr&&/^\d{2,3}\.\d{1,2}$/.test(w.text)&&
+      (w.y<fr.y||w.y>fr.y+fr.h||w.x<fr.x||w.x>fr.x+fr.w));
+    if(totals.length===1)printedArea=Number(totals[0].text);
     if(known>0){
      mpp=known/bw;scaleSource='你填的全屋寬度 '+known+' m';
     }else{
-     st.textContent='正在核對圖上標註…';
-     const ocr=await Promise.race([image.ocrPromise??{},new Promise(resolve=>setTimeout(()=>resolve({}),1500))]);
-     if(!live||ticket!==sequence)return;
-     calibration=calibratePlan(predicted,ocr);
-     const totals=(ocr.words||[]).filter(w=>fr&&/^\d{2,3}\.\d{1,2}$/.test(w.text)&&
-       (w.y<fr.y||w.y>fr.y+fr.h||w.x<fr.x||w.x>fr.x+fr.w));
-     if(totals.length===1)printedArea=Number(totals[0].text);
+     calibration=ticks;
      const scale=calibration||estimateScale({totalPixelArea,frameSpanPx,areas:printedArea?[{value:printedArea}]:[],doors:predicted.doors,assumedMeters:0.02});
      mpp=scale.metersPerPixel;scaleSource=scale.detail;
     }
@@ -407,6 +412,7 @@ upload.wallPromise=detectImageWalls(upload,ticket).then(result=>{upload.wallResu
     }
     if(draft.stairs.length)draft.measurements=measureHome(draft);
     draft.calibration=calibration;draft.printedArea=printedArea;
+    draft.drawingAudit=compareDrawing(image.planGray,ticks,draft,printedArea);
     hs('#floorplan-review').hidden=false;hs('#floorplan-upload').hidden=true;
     hs('#floorplan-summary').textContent=draft.summary;
     hs('#floorplan-review-image').src=image.data;

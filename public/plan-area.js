@@ -40,3 +40,43 @@ export function measureHome(home){
  home.rooms.forEach((r,i)=>{r.area_sqm=round(net[i]);});
  return {footprint:round(footprint),clear:round(clear)};
 }
+
+// Count ink and enclosed pixels inside the two complete dimension spans.
+// Seed every white border pixel since the drawing can touch all four sides.
+function trace(gray,x,y,threshold){
+ const w=x.end-x.start,h=y.end-y.start,n=w*h;
+ const open=new Uint8Array(n),queue=new Int32Array(n);
+ let end=0;
+ function visit(i){if(open[i]){open[i]=0;queue[end++]=i;}}
+ for(let j=0;j<h;j++)for(let i=0;i<w;i++){
+  const k=j*w+i;
+  open[k]=gray.data[(j+y.start)*gray.width+i+x.start]>=threshold;
+  if(!i||!j||i===w-1||j===h-1)visit(k);
+ }
+ for(let a=0;a<end;a++){
+  const k=queue[a];
+  if(k%w)visit(k-1);
+  if(k%w!==w-1)visit(k+1);
+  visit(k-w);visit(k+w);
+ }
+ return (n-end)/n*x.mm*y.mm/1e6;
+}
+
+// This comparison is independent of the scale chosen for the saved home.
+// Never infer a scale, or change a room area, from agreement with a label.
+export function compareDrawing(gray,ticks,home,printedArea){
+ if(ticks?.source!=='ticks'||!ticks.width||!ticks.depth||!gray?.data||!home.measurements)return null;
+ const {width,depth,evidence}=ticks;
+ const axis=(horizontal,length,limit)=>evidence.find(r=>r.horizontal===horizontal&&r.mm/1000===length&&
+  Number.isInteger(r.start)&&Number.isInteger(r.end)&&r.start>=0&&r.start<r.end&&r.end<=limit);
+ const x=axis(true,width,gray.width),y=axis(false,depth,gray.height);
+ if(!x||!y||gray.data.length!==gray.width*gray.height)return null;
+ const ratio=width*depth/(home.width*home.depth);
+ const footprint=round(home.measurements.footprint*ratio),clear=round(home.measurements.clear*ratio);
+ const low=trace(gray,x,y,200),high=trace(gray,x,y,235);
+ // Leaking outlines and exterior annotations can both corrupt a flood fill.
+ const stable=low>0&&high-low<.01*low&&Math.abs(high-footprint)<.05*footprint;
+ const outline=stable?round((low+high)/2):null;
+ return {width,depth,segments:evidence.length,footprint,clear,outline,printedArea,
+  nearOutline:!!(outline&&printedArea>0&&Math.abs(outline-printedArea)<.03*printedArea&&Math.abs(clear-printedArea)>.06*printedArea)};
+}

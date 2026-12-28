@@ -39,7 +39,7 @@ export function classifyOpenings(openings,mask,width,height,imageGray,arcClassif
   // Missing original pixels are uncertainty, not evidence that an arc is absent.
   const classification=location.kind==='exterior-opening'&&!arc.available?'unknown':location.kind;
   const inclined=box.cls==='window'&&openings.windowSource==='yolo'&&obliqueWindow(windowEvidence,width,height,box);
-  if(box.cls==='door'&&arc?.available&&!arc.found&&pairedSwing(box,imageGray)){
+  if(box.cls==='door'&&arc?.available&&(!arc.found||box.score<DOOR_LIMITS.minScore)&&pairedSwing(box,imageGray)){
    arc.found=true;arc.double=true;
   }
   const isWindow=inclined||(classification==='exterior-opening'&&!arc.found);
@@ -64,9 +64,15 @@ export function doorsToHome(openings,frame,width,depth){
   const reasons=[];
   if(!door)reasons.push('门坐标或房屋比例尺无效');
   else if(!(door.w>0&&door.d>0))reasons.push('门尺寸或房屋比例尺无效');
-  // 分割回退没有检测置信度，不能伪造分数；有 score 的检测框则必须通过同一置信度闸。
-  if(score!==null&&(!Number.isFinite(score)||score<DOOR_LIMITS.minScore))reasons.push('门检测置信度低于 0.30 或无效');
+  // Keep the raw detector score. A paired swing has two independent
+  // hinge/leaf fits; only use it where floor and outdoors face each other.
+  const sides=[box.location?.sideA,box.location?.sideB];
+  const paired=box.originalClass==='door'&&box.classification==='exterior-opening'&&
+   box.arc?.found&&box.arc.double&&[0,4].every(cls=>sides.some(s=>s?.total>0&&s.counts[cls]/s.total>=.8));
+  const verifiedPair=paired&&score>0&&score<DOOR_LIMITS.minScore;
+  if(score!==null&&(!Number.isFinite(score)||score<DOOR_LIMITS.minScore&&!verifiedPair))reasons.push('门检测置信度低于 0.30 或无效');
   const check={index,box:{x:box.x,y:box.y,w:box.w,h:box.h},score,longSide,shortSide,valid:reasons.length===0,reasons};checks.push(check);
+  if(verifiedPair)check.evidence='paired-swing-and-exterior';
   check.classification=box.classification??'unknown';
   check.kind=box.classification==='exterior-opening'&&box.arc?.found?'entrance':isSliding?'sliding':'swing';
   if(check.valid)candidates.push({door:{...door,...(score===null?{}:{score}),kind:check.kind,...(box.arc?.double?{double:true}:{}),sourceIndex:index},check,score});

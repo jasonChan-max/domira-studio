@@ -34,9 +34,58 @@ export function cornerGlass(box,windows,gray){
  return null;
 }
 
+// Dimension marks can meet both the front glass and an inner slider.
+// Only discard a stub when the two longer, parallel openings bound it.
+function spansGlazingReturn(b,doors,windows){
+ if(b.wallSupport?.oblique||b.classification!=='interior-door'||b.arc?.found)return false;
+ const h=b.horizontal,len=h?b.w:b.h,t=h?b.h:b.w;
+ if(len>=2*t)return false;
+ const u=h?b.cy:b.cx,v=h?b.cx:b.cy;
+ const abuts=(p,sign)=>{
+  const along=h?p.cy:p.cx,span=h?p.h:p.w,cross=h?p.cx:p.cy;
+  return p.horizontal!==h&&span>1.5*len&&Math.abs(cross-v-sign*len/2)<t*.6&&
+   Math.abs(Math.abs(along-u)-span/2)<t;
+ };
+ return [-1,1].some(sign=>windows.some(w=>w.wallSupport?.railSamples&&abuts(w,sign))&&
+  doors.some(d=>d.score>b.score&&abuts(d,-sign)));
+}
+
+// A dimension line just outside a solid wall can fit a geometric arc.
+// Verify the entire parallel wall band on the indoor side before rejecting.
+function besideSolidWall(b,gray){
+ if(!gray?.data||b.originalClass!=='window'||b.classification!=='exterior-opening'||
+    !(b.arc?.modelScore<.15)||b.arc.double||b.wallSupport?.oblique)return false;
+ const h=b.horizontal,t=h?b.h:b.w,len=h?b.w:b.h;
+ if(t<5||len<2*t)return false;
+ const sign=b.location?.sideA?.dominant===0?-1:b.location?.sideB?.dominant===0?1:0;
+ if(!sign)return false;
+ let dark=0;
+ for(let i=0;i<16;i++){
+  const before=dark,u=(i-7.5)*len/16;
+  for(const d of [.7,.9,1.1]){
+   const v=sign*t*d,x=Math.floor(b.cx+(h?u:v)),y=Math.floor(b.cy+(h?v:u));
+   if(x<0||y<0||x>=gray.width||y>=gray.height)return false;
+   if(gray.data[y*gray.width+x]<=185)dark++;
+  }
+  if(dark===before)return false;
+ }
+ return dark>=.8*48;
+}
+
 export function resolveOpeningConflicts(doors,supported,gray,rejected){
  const kept=[];
  for(const b of doors){
+  const sides=[b.location?.sideA,b.location?.sideB];
+  if(b.originalClass==='window'&&b.arc?.available&&b.arc.support===0&&
+     sides.every(s=>s?.dominant===4&&s.counts[0]===0)){
+   rejected.push({...b,reason:'框兩側均在室外，無地板或實測門弧'});continue;
+  }
+  if(besideSolidWall(b,gray)){
+   rejected.push({...b,reason:'框沿室外標線，室內側為連續實牆'});continue;
+  }
+  if(spansGlazingReturn(b,doors,supported.windows)){
+   rejected.push({...b,reason:'短框跨接窗帶與平行開口，沒有獨立門洞'});continue;
+  }
   const curve=cornerGlass(b,supported.windows,gray);
   if(curve){
    supported.windows.push(curve);
