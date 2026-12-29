@@ -127,16 +127,28 @@ function addOpening(room, kind, center, widthM) {
 }
 
 const doors = [], windows = [];
+// Dataset angles are math convention (x east, y north); home coords are
+// x east, z south, so a direction angle flips sign.
+const homeDeg = deg => deg == null ? null : round(norm360(-deg));
 for (const d of plan.doors) {
   const [x, z] = toHome(d.center);
   const horizontal = d.orientation === 'horizontal';
+  const frame = round(d.frameThickness_m || .18);
+  // Every swing leaf survives (double doors included): hinge, leaf radius
+  // and closed/open directions drive the plan door symbol + swing arc.
+  const leaves = (d.leaves || []).map(leaf => ({
+    hinge: toHome(leaf.hinge), radius_m: round(leaf.leafRadius_m),
+    closedDeg: homeDeg(leaf.closedDirDeg), openDeg: homeDeg(leaf.openDirDeg),
+  }));
   doors.push({
     id: d.id, x, z,
-    w: horizontal ? round(d.width_m) : .18, d: horizontal ? .18 : round(d.width_m),
+    w: horizontal ? round(d.width_m) : frame, d: horizontal ? frame : round(d.width_m),
     horizontal, width_m: d.width_m, doorType: d.doorType,
     connectsRoomIds: d.connectsRoomIds, confidence: d.confidence,
+    ...(leaves.length ? {leaves, double: leaves.length > 1} : {}),
+    ...(d.doorType === 'sliding' ? {panelCount: d.panelCount || d.slidingPanelsV14 || 2} : {}),
     ...(d.hinge ? {hinge: toHome(d.hinge)} : {}),
-    ...(d.intoDeg != null ? {intoDeg: d.intoDeg} : {}),
+    ...(d.intoDeg != null ? {intoDeg: homeDeg(d.intoDeg)} : {}),
   });
   for (const id of d.connectsRoomIds) if (id && roomById.has(id)) addOpening(roomById.get(id), 'door', d.center, d.width_m);
 }
@@ -144,22 +156,144 @@ for (const w of plan.windows) {
   if (w.reclassifiedAsDoorIdV15) continue; // door frame in window layer; counted as door
   const [x, z] = toHome(w.center);
   const horizontal = w.orientation === 'horizontal';
-  windows.push({id: w.id, x, z, w: horizontal ? round(w.width_m) : .18, d: horizontal ? .18 : round(w.width_m), horizontal, width_m: w.width_m, confidence: w.confidence});
+  const frame = round(Math.min(w.bbox[2] - w.bbox[0], w.bbox[3] - w.bbox[1]) || .18);
+  windows.push({id: w.id, x, z, w: horizontal ? round(w.width_m) : frame, d: horizontal ? frame : round(w.width_m), horizontal, width_m: w.width_m, confidence: w.confidence});
   const room = roomAt(w.center);
   if (room) addOpening(room, 'window', w.center, w.width_m);
 }
 
-// Walls: axis-aligned segments become h/v runs; diagonals kept as segments
-// for the report only (scene renders h/v). Masonry-new walls included.
-const wallsH = [], wallsV = [];
-let diagonalWalls = 0;
-const wallSegments = [...plan.walls, ...(plan.masonryWalls || []).map(m => m.segment).filter(Boolean)];
-for (const [a, b] of wallSegments) {
+// Walls: the drawing stores double-line wall faces. Merge collinear runs,
+// pair parallel faces into thick wall blocks (real thickness, door/window
+// openings cut by the renderer), keep unpaired/diagonal runs as segments,
+// and classify exterior / interior / masonry-new. Railings stay half-height.
+const rawLines = []; // {axis:'h'|'v', coord, from, to, kind}
+const diagonalSegments = [];
+const pushSegment = ([a, b], kind) => {
   const [ax, az] = toHome(a), [bx, bz] = toHome(b);
-  if (Math.abs(az - bz) < .02 && Math.abs(ax - bx) > .05) wallsH.push({z: az, x0: Math.min(ax, bx), x1: Math.max(ax, bx), thickness: .12});
-  else if (Math.abs(ax - bx) < .02 && Math.abs(az - bz) > .05) wallsV.push({x: ax, z0: Math.min(az, bz), z1: Math.max(az, bz), thickness: .12});
-  else diagonalWalls++;
+  if (Math.abs(az - bz) < .02 && Math.abs(ax - bx) > .03)
+    rawLines.push({axis: 'h', coord: round((az + bz) / 2), from: Math.min(ax, bx), to: Math.max(ax, bx), kind});
+  else if (Math.abs(ax - bx) < .02 && Math.abs(az - bz) > .03)
+    rawLines.push({axis: 'v', coord: round((ax + bx) / 2), from: Math.min(az, bz), to: Math.max(az, bz), kind});
+  else if (Math.hypot(bx - ax, bz - az) > .03)
+    diagonalSegments.push({x1: ax, z1: az, x2: bx, z2: bz, thickness: .12, kind});
+};
+for (const seg of plan.walls) pushSegment(seg, 'wall');
+for (const m of plan.masonryWalls || []) if (m.segment) pushSegment(m.segment, 'masonry');
+
+// Merge collinear overlapping/adjacent runs (gap <= 3cm is drawing noise;
+// real door/window gaps are wider and stay open, blocks get cut anyway).
+function mergeLines(lines) {
+  const groups = new Map();
+  for (const l of lines) {
+    const key = l.axis + ':' + l.kind + ':' + Math.round(l.coord * 100);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(l);
+  }
+  const out = [];
+  for (const group of groups.values()) {
+    group.sort((a, b) => a.from - b.from);
+    let cur = {...group[0]};
+    for (const l of group.slice(1)) {
+      if (l.from <= cur.to + .03) cur.to = Math.max(cur.to, l.to);
+      else { out.push(cur); cur = {...l}; }
+    }
+    out.push(cur);
+  }
+  return out.filter(l => l.to - l.from > .03);
 }
+
+// Exterior test: sample both faces against room polygons (home coords).
+const roomRingsHome = rooms.map(r => r.polygon.map(([px, pz]) => [r.x + px, r.z + pz]));
+const inAnyRoom = ([x, z]) => roomRingsHome.some(ring => pointInPolygon([x, z], ring));
+function classify(axis, coord, from, to, thickness, kind) {
+  if (kind === 'masonry') return 'masonry';
+  const mid = (from + to) / 2, off = thickness / 2 + .18;
+  const a = axis === 'h' ? [mid, coord - off] : [coord - off, mid];
+  const b = axis === 'h' ? [mid, coord + off] : [coord + off, mid];
+  return inAnyRoom(a) && inAnyRoom(b) ? 'interior' : 'exterior';
+}
+
+// Pair parallel faces 8-40cm apart with substantial overlap into blocks;
+// leftover tails of the longer face stay as lines for another pairing pass.
+function pairFaces(lines) {
+  const blocks = [];
+  let pool = lines.map(l => ({...l}));
+  for (let pass = 0; pass < 4 && pool.length; pass++) {
+    const candidates = [];
+    for (let i = 0; i < pool.length; i++) for (let j = i + 1; j < pool.length; j++) {
+      const a = pool[i], b = pool[j];
+      if (a.axis !== b.axis) continue;
+      const gap = Math.abs(a.coord - b.coord);
+      if (gap < .06 || gap > .45) continue;
+      const from = Math.max(a.from, b.from), to = Math.min(a.to, b.to);
+      const overlap = to - from;
+      if (overlap < .18 || overlap < .4 * Math.min(a.to - a.from, b.to - b.from)) continue;
+      candidates.push({i, j, from, to, overlap, gap});
+    }
+    if (!candidates.length) break;
+    candidates.sort((p, q) => q.overlap - p.overlap);
+    const used = new Set(), next = [];
+    for (const c of candidates) {
+      if (used.has(c.i) || used.has(c.j)) continue;
+      used.add(c.i); used.add(c.j);
+      const a = pool[c.i], b = pool[c.j];
+      const kind = a.kind === 'masonry' || b.kind === 'masonry' ? 'masonry' : 'wall';
+      const coord = (a.coord + b.coord) / 2;
+      const wallKind = classify(a.axis, coord, c.from, c.to, c.gap, kind);
+      blocks.push(a.axis === 'h'
+        ? {x0: round(c.from), y0: round(Math.min(a.coord, b.coord)), x1: round(c.to), y1: round(Math.max(a.coord, b.coord)), thickness: round(c.gap), kind: wallKind}
+        : {x0: round(Math.min(a.coord, b.coord)), y0: round(c.from), x1: round(Math.max(a.coord, b.coord)), y1: round(c.to), thickness: round(c.gap), kind: wallKind});
+      for (const l of [a, b]) {
+        if (c.from - l.from > .05) next.push({...l, to: c.from});
+        if (l.to - c.to > .05) next.push({...l, from: c.to});
+      }
+    }
+    pool = [...pool.filter((_, i) => !used.has(i)), ...next];
+  }
+  return {blocks, leftover: pool};
+}
+
+// Drop near-duplicate parallel faces (<=5cm apart, mostly overlapping):
+// the drawing repeats some faces and pairing them would make sliver walls.
+function dedupeFaces(lines) {
+  const sorted = [...lines].sort((a, b) => (b.kind === 'masonry') - (a.kind === 'masonry') || (b.to - b.from) - (a.to - a.from));
+  const kept = [];
+  for (const l of sorted) {
+    const dup = kept.some(k => k.axis === l.axis && Math.abs(k.coord - l.coord) <= .05 &&
+      Math.min(k.to, l.to) - Math.max(k.from, l.from) > .7 * (l.to - l.from));
+    if (!dup) kept.push(l);
+  }
+  return kept;
+}
+
+const mergedLines = dedupeFaces(mergeLines(rawLines));
+const {blocks: wallBlocks, leftover} = pairFaces(mergedLines);
+const segOut = l => {
+  const kind = classify(l.axis, l.coord, l.from, l.to, .12, l.kind);
+  const thickness = kind === 'exterior' ? .2 : .12;
+  return l.axis === 'h'
+    ? {x1: round(l.from), z1: l.coord, x2: round(l.to), z2: l.coord, thickness, kind}
+    : {x1: l.coord, z1: round(l.from), x2: l.coord, z2: round(l.to), thickness, kind};
+};
+const wallSegmentsOut = [
+  ...leftover.map(segOut),
+  ...diagonalSegments.map(s => ({...s, kind: s.kind === 'masonry' ? 'masonry' : 'exterior'})),
+];
+// Railings: double-line outline, keep the outer ring only, half height.
+const railings = [];
+{
+  const rings = [...(plan.railings || [])].sort((a, b) => (b.perimeter_m || 0) - (a.perimeter_m || 0));
+  const kept = [];
+  for (const ring of rings) {
+    const segs = (ring.segments || []).map(([a, b]) => {
+      const [x1, z1] = toHome(a), [x2, z2] = toHome(b);
+      return {x1, z1, x2, z2, height: 1.05};
+    });
+    const near = kept.some(k => segs.some(s => Math.hypot(s.x1 - k.x1, s.z1 - k.z1) < .1));
+    if (!near) { kept.push(...segs); railings.push(...segs); }
+  }
+}
+const diagonalWalls = diagonalSegments.length;
 
 // Furniture: combo parents with split children are replaced by the children.
 const childParents = new Set(plan.furniture.filter(f => f.parentId).map(f => f.parentId));
@@ -223,7 +357,7 @@ const home = {
   summary: '示範全屋：由真實平面圖提取的多房間模型（匿名），打開即可看大平面圖、逐房規劃。',
   warnings: ['示範資料：房間輪廓、門窗與家具位置取自圖紙提取，個別低置信空間（如過道／洗衣區未分割）需核對；非施工圖。'],
   rooms, doors, windows,
-  walls: {h: wallsH, v: wallsV},
+  walls: {h: [], v: [], blocks: wallBlocks, segments: wallSegmentsOut, railings},
 };
 
 const report = {
@@ -231,7 +365,11 @@ const report = {
   items: rooms.reduce((n, r) => n + r.items.length, 0),
   itemsByRoom: Object.fromEntries(rooms.map(r => [r.name, r.items.length])),
   doors: doors.length, windows: windows.length,
-  wallsH: wallsH.length, wallsV: wallsV.length, diagonalWalls,
+  doorLeaves: doors.reduce((n, d) => n + (d.leaves?.length || 0), 0),
+  slidingPanels: doors.reduce((n, d) => n + (d.panelCount || 0), 0),
+  wallBlocks: wallBlocks.length,
+  wallBlocksByKind: Object.fromEntries(['exterior', 'interior', 'masonry'].map(k => [k, wallBlocks.filter(b => b.kind === k).length])),
+  wallSegments: wallSegmentsOut.length, railings: railings.length, diagonalWalls,
   omitted,
 };
 

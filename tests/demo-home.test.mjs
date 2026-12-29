@@ -69,3 +69,64 @@ test('senior assessment runs per room on the imported geometry', () => {
   assert.ok(result.total >= 1);
   assert.equal(result.target.ok, true);
 });
+
+test('doors keep swing leaves, sliding panels and plan symbols', async () => {
+  const swing = DEMO_HOME.doors.filter(d => d.doorType === 'swing');
+  const sliding = DEMO_HOME.doors.filter(d => d.doorType === 'sliding');
+  assert.equal(swing.length, 8);
+  assert.equal(sliding.length, 3);
+  // Every swing leaf: hinge at the opening edge, radius within net width.
+  for (const d of swing) {
+    assert.ok(d.leaves?.length >= 1, d.id + ' leaves');
+    for (const leaf of d.leaves) {
+      assert.ok(leaf.radius_m >= .55 && leaf.radius_m <= d.width_m, d.id + ' radius');
+      assert.ok(Math.abs(leaf.hinge[0] - d.x) <= d.w / 2 + .15, d.id + ' hinge x');
+      assert.ok(Math.abs(leaf.hinge[1] - d.z) <= d.d / 2 + .15, d.id + ' hinge z');
+      assert.ok(Number.isFinite(leaf.openDeg) && Number.isFinite(leaf.closedDeg));
+    }
+  }
+  assert.equal(DEMO_HOME.doors.find(d => d.width_m === 1.9).leaves.length, 2, 'double door keeps both leaves');
+  assert.deepEqual(sliding.map(d => d.panelCount), [4, 3, 4]);
+  const svg = homePlanSVG(DEMO_HOME);
+  assert.equal((svg.match(/data-door-arc/g) || []).length, 9);
+  assert.equal((svg.match(/data-door-leaf/g) || []).length, 9);
+  assert.equal((svg.match(/data-door-panel/g) || []).length, 11);
+  assert.match(svg, /推拉門 · 淨寬 3\.2/);
+  assert.match(svg, /客餐廳 ↔ 兒童房|兒童房 ↔ 客餐廳/);
+  const {buildHomeGeometry} = await import('../public/home-scene.js');
+  const group = buildHomeGeometry(structuredClone(DEMO_HOME), false);
+  const count = key => { let n = 0; group.traverse(o => { if (o.userData?.[key]) n++; }); return n; };
+  assert.equal(count('doorArc'), 9);
+  assert.equal(count('slidingPanel'), 11);
+  assert.equal(count('railing'), 4);
+});
+
+test('walls are thick blocks and segments, classified, with openings cut', async () => {
+  const {blocks, segments, railings} = DEMO_HOME.walls;
+  assert.ok(blocks.length >= 60 && blocks.length < 340, 'paired blocks replace raw lines');
+  assert.ok(segments.length >= 50, 'unpaired/diagonal runs kept, not dropped');
+  assert.equal(railings.length, 4);
+  for (const kind of ['exterior', 'interior', 'masonry']) {
+    assert.ok(blocks.some(b => b.kind === kind) || segments.some(s => s.kind === kind), kind + ' present');
+  }
+  for (const b of blocks) {
+    assert.ok(b.x1 > b.x0 && b.y1 > b.y0);
+    assert.ok(b.thickness >= .06 && b.thickness <= .45, 'real wall thickness');
+  }
+  // No wall block solid fills a door opening centre (plan view).
+  const {cutWallBlock} = await import('../public/wall-openings.js');
+  for (const d of DEMO_HOME.doors) {
+    for (const b of blocks) {
+      const solids = cutWallBlock(b, DEMO_HOME.doors, DEMO_HOME.windows, 2.7).solids
+        .filter(p => p.kind !== 'lintel');
+      for (const p of solids) {
+        const inside = d.x > p.x0 + .02 && d.x < p.x1 - .02 && d.z > p.y0 + .02 && d.z < p.y1 - .02;
+        assert.ok(!inside, d.id + ' opening blocked by wall');
+      }
+    }
+  }
+  const svg = homePlanSVG(DEMO_HOME);
+  for (const kind of ['exterior', 'interior', 'masonry', 'railing']) {
+    assert.match(svg, new RegExp('data-wall="' + kind + '"'), kind + ' in SVG');
+  }
+});

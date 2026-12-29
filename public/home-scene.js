@@ -34,6 +34,31 @@ const wallMaterial=new THREE.MeshStandardMaterial({color:'#d8ddd3',roughness:.82
  const doorH=Math.min(2.05,(home.height||2.7)-.15);
  for(const d of (home.doors||[])){
   if(!Number.isFinite(d.x)||!Number.isFinite(d.z))continue;
+  if(d.leaves?.length&&!d.oblique){
+   // Swing door: leaf rests in its drawn open position, arc on the floor
+   // shows the swing sector (plan symbol, readable from the top view).
+   for(const leaf of d.leaves){
+    const [hx,hz]=leaf.hinge,r=leaf.radius_m,rad=leaf.openDeg*Math.PI/180;
+    const leafMesh=box(group,r,doorH,.045,'#b98a5a',hx+Math.cos(rad)*r/2,doorH/2,hz+Math.sin(rad)*r/2);
+    leafMesh.rotation.y=-rad;leafMesh.castShadow=!overview;leafMesh.userData.door=true;
+    let sweep=((leaf.openDeg-leaf.closedDeg)%360+360)%360;if(sweep>180)sweep-=360;
+    const pts=[];
+    for(let i=0;i<=20;i++){const a=(leaf.closedDeg+sweep*i/20)*Math.PI/180;pts.push(new THREE.Vector3(hx+r*Math.cos(a),.012,hz+r*Math.sin(a)));}
+    const arc=new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts),new THREE.LineBasicMaterial({color:'#d2b77f',transparent:true,opacity:.75}));
+    arc.userData.doorArc=true;group.add(arc);
+   }
+   continue;
+  }
+  if((d.doorType==='sliding'||d.panelCount)&&!d.oblique){
+   const panels=Math.max(2,d.panelCount||2),along=d.horizontal?d.w:d.d,pw=along/panels;
+   for(let i=0;i<panels;i++){
+    const off=-along/2+pw*(i+.5),side=(i%2?1:-1)*.04;
+    const panel=box(group,d.horizontal?pw-.01:.05,doorH,d.horizontal?.05:pw-.01,'#c8a06a',
+     d.horizontal?d.x+off:d.x+side,doorH/2,d.horizontal?d.z+side:d.z+off);
+    panel.castShadow=!overview;panel.userData.door=true;panel.userData.slidingPanel=true;
+   }
+   continue;
+  }
   let x=d.x,z=d.z,w=d.horizontal?d.w:.07,dep=d.horizontal?.07:d.d,angle=0;
   if(d.oblique){
    const [a,b,c,e]=d.oblique;
@@ -86,16 +111,34 @@ const wallMaterial=new THREE.MeshStandardMaterial({color:'#d8ddd3',roughness:.82
  }
  const blockWindows=new Set();
  const blockGlass=new THREE.MeshPhysicalMaterial({color:'#a5c5cf',transparent:true,opacity:.4,roughness:.15,metalness:.15,side:THREE.DoubleSide});
+ const kindMaterials={exterior:new THREE.MeshStandardMaterial({color:'#e0dacb',roughness:.85,side:THREE.DoubleSide}),
+  interior:new THREE.MeshStandardMaterial({color:'#ccd6c8',roughness:.85,side:THREE.DoubleSide}),
+  masonry:new THREE.MeshStandardMaterial({color:'#d9b183',roughness:.9,side:THREE.DoubleSide})};
  if(useBlocks){
   for(const b of wallBlocks){
    const parts=cutWallBlock(b,home.doors,home.windows,home.height);
    for(const p of [...parts.solids,...parts.glass]){
-    const mesh=box(group,p.x1-p.x0,p.top-p.bottom,p.y1-p.y0,p.kind==='glass'?blockGlass:wallMaterial,(p.x0+p.x1)/2,(p.bottom+p.top)/2,(p.y0+p.y1)/2);
-    mesh.userData.wall=p.kind!=='glass';mesh.userData.window=p.kind==='glass';mesh.userData.wallPart=p.kind;
+    const mesh=box(group,p.x1-p.x0,p.top-p.bottom,p.y1-p.y0,p.kind==='glass'?blockGlass:(kindMaterials[b.kind]||wallMaterial),(p.x0+p.x1)/2,(p.bottom+p.top)/2,(p.y0+p.y1)/2);
+    mesh.userData.wall=p.kind!=='glass';mesh.userData.window=p.kind==='glass';mesh.userData.wallPart=p.kind;mesh.userData.wallKind=b.kind||'wall';
     mesh.castShadow=!overview&&p.kind!=='glass';
    }
    for(const o of parts.openings)if(o.kind==='window')blockWindows.add(o.index);
   }
+ }
+ // Unpaired/diagonal wall runs and half-height railings (demo import):
+ // rendered as thick segments so no extracted wall silently disappears.
+ for(const seg of home.walls?.segments||[]){
+  const len=Math.hypot(seg.x2-seg.x1,seg.z2-seg.z1);if(!(len>.02))continue;
+  const mesh=box(group,len,home.height,seg.thickness||.12,kindMaterials[seg.kind]||wallMaterial,(seg.x1+seg.x2)/2,home.height/2,(seg.z1+seg.z2)/2);
+  mesh.rotation.y=-Math.atan2(seg.z2-seg.z1,seg.x2-seg.x1);
+  mesh.userData.wall=true;mesh.userData.wallKind=seg.kind||'wall';mesh.castShadow=!overview;
+ }
+ for(const seg of home.walls?.railings||[]){
+  const len=Math.hypot(seg.x2-seg.x1,seg.z2-seg.z1);if(!(len>.02))continue;
+  const h=seg.height||1.05;
+  const mesh=box(group,len,h,.05,new THREE.MeshStandardMaterial({color:'#6fb3a8',roughness:.6,transparent:true,opacity:.55,side:THREE.DoubleSide}),(seg.x1+seg.x2)/2,h/2,(seg.z1+seg.z2)/2);
+  mesh.rotation.y=-Math.atan2(seg.z2-seg.z1,seg.x2-seg.x1);
+  mesh.userData.railing=true;
  }
  const sceneWalls=useBlocks||useContours?[]:(home.rooms.every(r=>r.polygon?.length>=3)&&detectedWalls.length?detectedWalls:planWalls(home));
  let glassMaterial;

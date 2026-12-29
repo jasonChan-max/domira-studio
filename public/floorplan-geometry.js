@@ -239,4 +239,6 @@ export function scaleDetectedGeometry(home,axis,factor){
  for(const wall of home.walls?.v||[]){if(horizontal){wall.x*=factor;if(Number.isFinite(wall.thickness))wall.thickness*=factor;}else{wall.z0*=factor;wall.z1*=factor;}}
  for(const b of home.walls?.blocks||[]){b[horizontal?'x0':'y0']*=factor;b[horizontal?'x1':'y1']*=factor;}
  for(const s of home.walls?.contours||[])for(const ring of [s.outer,...(s.holes||[])])for(const p of ring)p[horizontal?0:1]*=factor;
+ for(const seg of [...(home.walls?.segments||[]),...(home.walls?.railings||[])]){seg[horizontal?'x1':'z1']*=factor;seg[horizontal?'x2':'z2']*=factor;if(Number.isFinite(seg.thickness))seg.thickness*=factor;}
+ for(const d of home.doors||[])for(const leaf of d.leaves||[]){leaf.hinge[horizontal?0:1]*=factor;leaf.radius_m*=factor;}
 }
