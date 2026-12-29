@@ -335,3 +335,31 @@ overlapAllowedWith 豁免與護欄（吞椅/超上限/側向/沙發-茶几不豁
 tv_screen 分母/朝向計分/面牆違規/輸入驗證、多種子均分取優與同種子
 集確定性、`maxMs` 綁定時 truncated 標記、接口預算成本模型與兩階段
 診斷合計。全套 428 測試。
+
+## 数据集 v1.5：砌筑墙并入与漏门补全（2026-12-29）
+
+训练数据集升至 v1.5（`domira-training-data/dataset-v1.5.json`，构建
+`build_v15.py`、校验 `validate_v15.py`、对账 `reconcile-v15/REPORT.md`）：
+
+- 砌筑（新砌墙）实体为闭合矩形墙体轮廓且跨门窗洞口封堵，逐边扣除
+  与现有 walls 重合段、洞口段后，南沙主平面净并入 8 段/5.159m
+  （`wallType=masonry_new` 标注在 `plan.masonryWalls[]`，`walls[]`
+  保持裸线段格式）；护栏进 `plan.railings`（半高障碍，不进 walls、
+  不作分割墙面）；清拆进 `plan.demolitionWalls`
+  （`excludedFromCurrent=true`，不计现状墙）。东湖无同类图层。
+- 漏门 14 扇补进 doors（南沙 1、变体 13；双扇合并计），带
+  hinge/into/connects 与净宽校准（叶半径+0.105m）；15 扇漏叶清零。
+  var2 一件无源插入为源图重复插入，重复条目已删，FAKE 家具清零。
+- 房间 polygon 不重算（面积变化 0）：砌筑边线 93.6% 在 polygon
+  边界 0.30m 内，v1.4 墙面拟合已用砌筑源线作屏障。
+- 对账：各平面墙图层漏检/虚检覆盖率 1.0；南沙墙+砌筑原始 0.9782
+  （含故意不并入的洞口封堵段），洞口调整后 1.0。
+- plan-test v5 复跑（三房真实+打乱×适老/轮椅，wallFace 主口径）：
+  南沙真实适老 8/8、接口打乱三房两档 6/6 `improved:true`，与 v4
+  修复后锚点持平，v1.5 无退化；新补 door-11 与砌筑段均在客餐厅
+  多边形外，不影响入口与动线。东湖真实适老搬动实测 1.66m，与此前
+  记录的 0.56m 不一致——该值实为 v4 对照口径（洪泛+0.30m）数字，
+  wallFace 口径基线以 v5 实测为准；三房输入 payload 与 v4 逐字节
+  相同，排除数据侧退化。
+- 全套测试 442/442，build/validate 通过。本轮无代码行为变更，
+  仅文档记录数据集口径。
