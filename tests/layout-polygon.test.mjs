@@ -172,7 +172,7 @@ test('worker search budget adapts to furniture count and room area, with caps', 
   const huge = workerSearchBudget({room: {width: 20, depth: 8, height: 2.7}, items: Array(24)});
   assert.ok(bigger.iterations > small.iterations);
   assert.ok(bigger.maxMs > small.maxMs);
-  assert.equal(huge.iterations, 2600);
+  assert.equal(huge.iterations, 6000);
   assert.equal(huge.maxMs, 4500);
   // Polygon rooms budget by polygon area, not the bounding rectangle.
   const polyBudget = workerSearchBudget({room: lRoom(), items: Array(6)});

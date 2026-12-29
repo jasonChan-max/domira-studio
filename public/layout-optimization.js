@@ -1,17 +1,20 @@
 import {CATALOG,validateRoom,itemBounds,layoutOpenings,furnitureFront} from './domain.js';
-import {MOBILITY_PROFILES,planCirculation,roomPolygon,roomArea,pointInPolygon,segmentInPolygon,itemInPolygon} from './circulation-domain.js';
+import {MOBILITY_PROFILES,planCirculation,createRoutePlanner,roomPolygon,roomArea,pointInPolygon,polygonDistance,segmentInPolygon,itemInPolygon,itemCorners} from './circulation-domain.js';
 
 export const FIXED_TYPES=new Set(['sink','cooktop','stove']);
 
 // Reachability denominator口径: only destination furniture counts — pieces a
-// person walks to and uses from the front. Excluded: decor (rug/plant/lamp),
-// companion pieces whose front is not a destination (table = coffee/side/
-// bedside table, reached via its seat and scored by the sofa-table gap;
-// stool/ottoman), and locked built-in storage (fixed cabinets: their front
+// person walks to and uses. Excluded: decor (rug/plant/lamp), companion
+// pieces whose front is not a destination (table = coffee/side/bedside
+// table and dining = dining table: both are reached via their seats and
+// scored by seat spacing; a dining table has no single front, and counting
+// it plus its six chairs made real dining sets read 0/10 in plan-test-v2),
+// stool/ottoman, and locked built-in storage (fixed cabinets: their front
 // point often lands inside a cabinet run, and they cannot move anyway).
 // The explicitly selected target always counts, whatever its type, so a
-// user can still ask for a route to a stool or a fixed cabinet.
-const NON_ROUTE_TYPES=new Set(['rug','plant','lamp','table','stool']);
+// user can still ask for a route to a stool, a dining table or a fixed
+// cabinet (access points below define how those are reached).
+const NON_ROUTE_TYPES=new Set(['rug','plant','lamp','table','dining','stool']);
 const LOCKED_STORAGE_TYPES=new Set(['cabinet','wardrobe','bookshelf']);
 export const routeTargets=(items,targetId)=>items.filter(i=>i.id===targetId
  ||(!NON_ROUTE_TYPES.has(i.type)&&!(i.locked&&LOCKED_STORAGE_TYPES.has(i.type))));
@@ -28,27 +31,109 @@ export function validateOptimizationInput(body){
  if(!MOBILITY_PROFILES[body.config?.profile]||!target||['rug','plant','lamp'].includes(target.type))throw new Error('請選擇使用需求及目的家具。');
  planCirculation(body,body.config);return body;
 }
-// SAT checks actual rotated footprints, without allowing an overlap tolerance.
-export function overlaps(a,b){if(a.type==='rug'||b.type==='rug')return false;for(const angle of [a.rotation,b.rotation])for(const axis of [0,90]){const t=(angle+axis)*Math.PI/180,x=Math.cos(t),z=Math.sin(t),radius=i=>{const r=i.rotation*Math.PI/180;return Math.abs(x*Math.cos(r)+z*Math.sin(r))*i.w/2+Math.abs(-x*Math.sin(r)+z*Math.cos(r))*i.d/2;};if(Math.abs((a.x-b.x)*x+(a.z-b.z)*z)>=radius(a)+radius(b)-1e-6)return false;}return true;}
 
-// --- Seat-access口径 --------------------------------------------------------
-// planCirculation asks for a full corridor-width clear zone in front of the
-// target. For a sofa that zone is exactly where the coffee table belongs,
-// so a correct sofa+table grouping reads as "unreachable". The effective
-// (seat-access)口径 separates sitting reachability from table reach: for a
-// seat blocked only by a companion table in reach band, re-plan with that
-// table removed as an obstacle for this target only. Raw results are always
-// reported alongside; planCirculation itself is unchanged. This lives here
-// (not layout-search) so arbitration and search share one口径.
+// --- Footprint overlap, with the chair-tuck model ---------------------------
+// SAT checks actual rotated footprints. One deliberate model correction
+// (plan-test-v2): a dining/desk chair tucked under its table is the normal
+// resting state, and a round table imported as its square bounding box
+// overlaps every correctly placed chair at the corners (real depths
+// 0.07-0.26 m). So for a chair facing a table/dining/desk, the chair's
+// front TUCK_DEPTH metres are treated as sliding under the tabletop: the
+// overlap test uses the chair footprint shrunk from the front by that
+// much. Everything else stays hard — chair side/back overlap, sofa-table,
+// chair-chair and any overlap deeper than the tuck still count, and the
+// chair centre must stay outside the table footprint. Trade-off: the
+// optimizer may push chairs in to free corridor space; that is real
+// behaviour, and chair reachability is judged at the pull-out point
+// behind the chair (below), so tucking cannot fake access.
+export const TUCK_DEPTH=.3;
+const TUCK_TABLE_TYPES=new Set(['table','dining','desk']);
+function tuckShrunk(chair,table){
+ if(chair.type!=='chair'||!TUCK_TABLE_TYPES.has(table.type))return null;
+ const f=furnitureFront(chair.rotation||0);
+ const dx=table.x-chair.x,dz=table.z-chair.z,dist=Math.hypot(dx,dz);
+ if(dist<.01||(f.x*dx+f.z*dz)/dist<.5)return null;
+ // Chair centre inside the table footprint is swallowed, not tucked.
+ const a=(table.rotation||0)*Math.PI/180;
+ const lx=dx*Math.cos(a)+dz*Math.sin(a),lz=-dx*Math.sin(a)+dz*Math.cos(a);
+ if(Math.abs(lx)<table.w/2&&Math.abs(lz)<table.d/2)return null;
+ const tuck=Math.min(TUCK_DEPTH,chair.d*.6);
+ return {...chair,d:chair.d-tuck,x:chair.x-f.x*tuck/2,z:chair.z-f.z*tuck/2};
+}
+// SAT penetration: {depth, axis} with depth>0 when footprints overlap
+// (axis is the minimum-translation direction, unsigned), depth<=0 with
+// the separating axis otherwise. Applies the tuck model to chair/table.
+export function overlapDepth(a,b){
+ if(a.type==='rug'||b.type==='rug')return {depth:-Infinity,axis:[1,0]};
+ const aa=tuckShrunk(a,b)||a,bb=tuckShrunk(b,a)||b;
+ let best=Infinity,axis=[1,0];
+ for(const item of [aa,bb])for(const turn of [0,90]){
+  const t=((item.rotation||0)+turn)*Math.PI/180,x=Math.cos(t),z=Math.sin(t);
+  const radius=i=>{const r=(i.rotation||0)*Math.PI/180;
+   return Math.abs(x*Math.cos(r)+z*Math.sin(r))*i.w/2+Math.abs(-x*Math.sin(r)+z*Math.cos(r))*i.d/2;};
+  const overlap=radius(aa)+radius(bb)-Math.abs((aa.x-bb.x)*x+(aa.z-bb.z)*z);
+  if(overlap<best){best=overlap;axis=[x,z];}
+ }
+ return {depth:best,axis};
+}
+export function overlaps(a,b){return overlapDepth(a,b).depth>1e-6;}
+
+// --- Seat focus -------------------------------------------------------------
+// The table/desk a seat is used with: nearest companion within reach, not
+// merely the first table in the items array (plan-test-v2: dining chairs
+// were judged against a side table listed before the dining table).
+export function seatFocus(seat,items){
+ const candidates=items.filter(i=>i.id!==seat.id
+  &&(i.type==='desk'&&seat.type==='chair'||i.type==='table'||i.type==='dining'));
+ if(!candidates.length)return null;
+ candidates.sort((a,b)=>edgeGap(seat,a)-edgeGap(seat,b));
+ const nearest=candidates[0];
+ // A seat metres from the nearest table is a lounge seat, not a badly
+ // placed dining chair: no focus beyond companion distance.
+ return edgeGap(seat,nearest)<1.2?nearest:null;
+}
+
+// --- Access口径 -------------------------------------------------------------
+// planCirculation asks for a full corridor-width clear zone in front of
+// the target. That is the right raw question for a cabinet front, but the
+// wrong use model for several pieces (plan-test-v2 real layouts read
+// 0/10): a sofa's front zone is where the coffee table belongs, a dining
+// chair is approached from behind and pulled out, a bed is entered from
+// the side, and a storage front is used standing close, not a corridor
+// radius away. The effective口径 therefore tries, in order:
+//   1. the raw front route (unchanged planCirculation口径);
+//   2. use-shaped access points (behind/side a chair, beside a bed,
+//      close in front of storage, around a dining table) reached by a
+//      full-width corridor plus a short final approach segment;
+//   3. for seats, the front route with the companion table removed as an
+//      obstacle for that target only (the original seat-access口径).
+// Access points sit ACCESS_OFFSET from the footprint edge (a standing /
+// transfer position, per profile) and must keep ACCESS_CLEARANCE from
+// every other obstacle and wall, with the approach segment keeping the
+// same clearance — so a point inside other furniture, or reachable only
+// by crossing furniture, never counts. The corridor itself never narrows:
+// only the final approach does. Raw results are always reported
+// alongside; planCirculation itself keeps its front口径.
 const SEAT_TYPES=new Set(['sofa','chair']);
 const COMPANION_TYPES=new Set(['table','dining']);
+export const ACCESS_OFFSET={standard:.28,senior:.3,wheelchair:.4};
+export const ACCESS_CLEARANCE={standard:.18,senior:.2,wheelchair:.3};
 // Axis-aligned edge gap between two rotated footprints (bounds approximation,
 // same convention as domain.js gapBetween).
+const boundsCache=new WeakMap();
+function boundsOf(item){
+ const cached=boundsCache.get(item);
+ if(cached&&cached.w===item.w&&cached.d===item.d&&cached.rotation===item.rotation)
+  return cached.bounds;
+ const bounds=itemBounds(item);
+ boundsCache.set(item,{w:item.w,d:item.d,rotation:item.rotation,bounds});
+ return bounds;
+}
 export function edgeGap(a,b){
- const ab=itemBounds(a),bb=itemBounds(b);
+ const ab=boundsOf(a),bb=boundsOf(b);
  return Math.max(Math.abs(a.x-b.x)-(ab.w+bb.w)/2,Math.abs(a.z-b.z)-(ab.d+bb.d)/2);
 }
-// Tables sitting in front of a seat within reach distance.
+// Tables sitting in front of a seat within reach distance, nearest first.
 export function companionsOf(seat,items){
  const f=furnitureFront(seat.rotation||0);
  return items.filter(i=>COMPANION_TYPES.has(i.type)&&i.id!==seat.id)
@@ -57,29 +142,150 @@ export function companionsOf(seat,items){
    const along=dx*f.x+dz*f.z;
    const side=Math.abs(-dx*f.z+dz*f.x);
    return along>0&&edgeGap(seat,i)<0.9&&side<(seat.w+i.w)/2;
+  })
+  .sort((a,b)=>edgeGap(seat,a)-edgeGap(seat,b));
+}
+// Chairs sitting in front of a desk (the desk is used from the chair spot).
+function deskChairs(desk,items){
+ const f=furnitureFront(desk.rotation||0);
+ return items.filter(i=>i.type==='chair'&&i.id!==desk.id)
+  .filter(i=>{
+   const dx=i.x-desk.x,dz=i.z-desk.z;
+   return dx*f.x+dz*f.z>0&&edgeGap(desk,i)<0.9;
   });
 }
+// Use-shaped standing points for a piece, in preference order.
+export function accessPointsFor(item,profile='senior'){
+ const offset=ACCESS_OFFSET[profile]??ACCESS_OFFSET.senior;
+ const clearance=ACCESS_CLEARANCE[profile]??ACCESS_CLEARANCE.senior;
+ const f=furnitureFront(item.rotation||0);
+ const right={x:f.z,z:-f.x};
+ const at=(along,side)=>({point:[
+   item.x+f.x*along+right.x*side,
+   item.z+f.z*along+right.z*side],clearance,maxConnect:.85});
+ const front=item.d/2+offset,back=-(item.d/2+offset);
+ const side=item.w/2+offset;
+ switch(item.type){
+  case 'chair':
+   // Pull-out point behind the chair first, then rear diagonals and
+   // sides (entering from the side when the back is against a wall).
+   return [at(back,0),at(back,item.w/2),at(back,-item.w/2),
+    at(-item.d*.1,side),at(-item.d*.1,-side)];
+  case 'bed':
+   // Beside the bed near the head/middle (front = foot), then the foot.
+   return [at(-item.d/6,side),at(-item.d/6,-side),
+    at(item.d/6,side),at(item.d/6,-side),at(front,0)];
+  case 'sofa':
+   return [at(0,side),at(0,-side),at(front,0)];
+  case 'dining':case 'table':
+   return [at(front,-item.w/4),at(front,item.w/4),at(back,-item.w/4),
+    at(back,item.w/4),at(0,side),at(0,-side),at(front,0),at(back,0)];
+  default:
+   // Storage, desk, appliances: standing close in front of the piece.
+   return [at(front,0),at(front,item.w/4),at(front,-item.w/4)];
+ }
+}
+// Route variants for one target, raw first. `kind` labels the口径 that
+// succeeded so reporting can say how a piece is reachable.
+function routeVariants(project,config,target){
+ const step=config.step??.15;
+ const radius=(MOBILITY_PROFILES[config.profile]||MOBILITY_PROFILES.senior).width/2;
+ const a=(target.rotation||0)*Math.PI/180,front=target.d/2+radius+step;
+ const rawGoal={point:[target.x-Math.sin(a)*front,target.z+Math.cos(a)*front],
+  clearance:radius,maxConnect:step*1.6};
+ const variants=[{kind:'raw',goalPoints:[rawGoal]}];
+ const access={kind:'access',goalPoints:accessPointsFor(target,config.profile)};
+ // A seat facing a wall is not usable from behind: pull-out/side access
+ // only counts when the seated person would face into the room.
+ if(SEAT_TYPES.has(target.type)){
+  const f=furnitureFront(target.rotation||0);
+  const frontPoint=[target.x+f.x*(target.d/2+.3),target.z+f.z*(target.d/2+.3)];
+  const poly=roomPolygon(project.room);
+  const facesRoom=poly?pointInPolygon(frontPoint,poly)
+   :Math.abs(frontPoint[0])<=project.room.width/2
+    &&Math.abs(frontPoint[1])<=project.room.depth/2;
+  if(!facesRoom)access.goalPoints=[];
+ }
+ if(target.type==='sofa'){
+  const companions=companionsOf(target,project.items);
+  if(companions.length)variants.push({kind:'companion',
+   goalPoints:[rawGoal],excludeIds:companions.map(i=>i.id)});
+  variants.push(access);
+ }else if(target.type==='chair'){
+  variants.push(access);
+  const companions=companionsOf(target,project.items);
+  if(companions.length)variants.push({kind:'companion',
+   goalPoints:[rawGoal],excludeIds:companions.map(i=>i.id)});
+ }else if(target.type==='desk'){
+  variants.push(access);
+  const chairs=deskChairs(target,project.items);
+  if(chairs.length)variants.push({kind:'companion',
+   goalPoints:[rawGoal,...access.goalPoints],excludeIds:chairs.map(i=>i.id)});
+ }else{
+  variants.push(access);
+ }
+ return variants;
+}
+// Batch assessment of every route target on one shared planner: raw and
+// effective results per target. Only the selected target pays for a
+// shortcut path; other targets report reachability + approximate length.
+export function assessRoutes(project,config,targets){
+ // Finer grid than the UI route checker: at step .15 a channel only
+ // ~0.1 m wider than the profile width can fall between grid phases and
+ // read as separated (plan-test-v2 son's room: 1.0 m band, senior .9).
+ // Batch planning makes step .1 affordable; search and arbitration share
+ // this口径 so their verdicts cannot diverge.
+ const cfg={...config,step:config.step??.1};
+ const planner=createRoutePlanner(project,cfg);
+ return targets.map(target=>{
+  const variants=routeVariants(project,cfg,target);
+  const wantPath=target.id===config.targetId;
+  const empty={ok:false,path:[],length:0,turns:0,width:planner.width,
+   profile:planner.profile,startPoint:planner.startPoint};
+  if(planner.empty)return {id:target.id,type:target.type,
+   raw:{...empty,reason:planner.empty},effective:{...empty,reason:planner.empty},
+   adjusted:false,accessKind:null,companionIds:[]};
+  const raw={...empty,...planner.routeVariant(variants[0],wantPath)};
+  if(raw.ok)return {id:target.id,type:target.type,raw,effective:raw,
+   adjusted:false,accessKind:'raw',companionIds:[],bottleneck:1};
+  for(let v=1;v<variants.length;v++){
+   const alt=planner.routeVariant(variants[v],wantPath);
+   if(alt.ok)return {id:target.id,type:target.type,raw,
+    effective:{...empty,...alt},adjusted:true,accessKind:variants[v].kind,
+    companionIds:variants[v].excludeIds||[],bottleneck:1};
+  }
+  // Access gradient for search scoring: reachable through a narrower
+  // corridor (75%/50% of profile width) earns partial credit, so opening
+  // a blocked corridor has a slope before it fully opens. Arbitration
+  // reachable counts only full width.
+  let bottleneck=0;
+  const accessVariant=variants.find(v=>v.kind==='access');
+  if(accessVariant)for(const scale of [.75,.5]){
+   if(planner.routeVariant({...accessVariant,widthScale:scale},false).ok){
+    bottleneck=scale;break;
+   }
+  }
+  return {id:target.id,type:target.type,raw,effective:raw,adjusted:false,
+   accessKind:null,companionIds:[],bottleneck};
+ });
+}
 export function seatAccessRoute(project,config,targetId){
- const raw=planCirculation(project,{...config,targetId});
- if(raw.ok)return {raw,effective:raw,adjusted:false};
  const target=project.items.find(i=>i.id===targetId);
- if(!target||!SEAT_TYPES.has(target.type))return {raw,effective:raw,adjusted:false};
- const companions=companionsOf(target,project.items);
- if(!companions.length)return {raw,effective:raw,adjusted:false};
- const ids=new Set(companions.map(i=>i.id));
- const reduced={...project,items:project.items.filter(i=>!ids.has(i.id))};
- const adjusted=planCirculation(reduced,{...config,targetId});
- return {raw,effective:adjusted.ok?adjusted:raw,adjusted:adjusted.ok,companionIds:[...ids]};
+ if(!target)return {raw:planCirculation(project,{...config,targetId}),
+  effective:null,adjusted:false};
+ const [route]=assessRoutes(project,config,[target]);
+ // Full raw shape (visited/rugs/reason) for standalone callers, on the
+ // same grid step as the batch assessment.
+ const raw=planCirculation(project,{...config,step:config.step??.1,targetId});
+ return {raw,effective:raw.ok?raw:route.effective,adjusted:route.adjusted,
+  accessKind:route.accessKind,companionIds:route.companionIds};
 }
 
 // Dual-口径 assessment: `reachable`/`target.ok` are the effective
-// (seat-access)口径 the search optimises; `rawReachable`/`target.rawOk`
-// keep the strict planCirculation口径 for reporting.
+// (access)口径 the search optimises; `rawReachable`/`target.rawOk` keep
+// the strict planCirculation front口径 for reporting.
 export function assessLayout(project,config){
- const routes=routeTargets(project.items,config.targetId).map(i=>{
-  const {raw,effective,adjusted}=seatAccessRoute(project,config,i.id);
-  return {id:i.id,raw,effective,adjusted};
- });
+ const routes=assessRoutes(project,config,routeTargets(project.items,config.targetId));
  const target=routes.find(r=>r.id===config.targetId);
  const empty={ok:false,length:0,turns:0,reason:'目的家具不存在。'};
  const raw=target?.raw||empty,effective=target?.effective||empty;
@@ -89,6 +295,7 @@ export function assessLayout(project,config){
   total:routes.length,
   target:{
    ok:effective.ok,rawOk:raw.ok,adjusted:!!target?.adjusted,
+   accessKind:target?.accessKind||null,
    length:effective.length||0,rawLength:raw.length||0,
    turns:effective.turns||0,reason:effective.reason,
   },
@@ -97,43 +304,168 @@ export function assessLayout(project,config){
  };
 }
 
-export function validateCandidate(project,placements,config){
- if(!Array.isArray(placements)||placements.length!==project.items.length||new Set(placements.map(i=>i?.id)).size!==project.items.length)throw new Error('AI 必須保留每件家具，且不能重複。');
- const ids=new Set(project.items.map(i=>i.id));if(placements.some(i=>!i||!ids.has(i.id)||!['x','z','rotation'].every(k=>Number.isFinite(i[k])&&Math.abs(i[k])<10000)||Object.keys(i).some(k=>!['id','x','z','rotation','reason'].includes(k))))throw new Error('AI 只能調整現有家具的位置與朝向。');
+// --- Hard validity, as graded violations ------------------------------------
+// One source of truth for "is this layout legal": validateCandidate throws
+// the first violation (hard gate for final output), while search scoring
+// sums graded penalties over all of them so an invalid imported layout
+// (tucked chairs beyond the model, a bed corner outside the polygon) has
+// a slope to climb instead of a flat -1000 with no gradient
+// (plan-test-v2: 8/12 runs rejected all 3000 candidates unchanged).
+// Each violation carries `amount` in metres (overlap depth, out-of-room
+// distance, facing shortfall scaled to metres) for the penalty and for
+// repair moves in layout-search.
+export function doorZonesFor(project,config){
  const poly=roomPolygon(project.room);
- const items=project.items.map(old=>{const p=placements.find(p=>p.id===old.id),rotation=((p.rotation%360)+360)%360;const item={...old,x:p.x,z:p.z,rotation};if((old.locked||FIXED_TYPES.has(old.type))&&(Math.hypot(p.x-old.x,p.z-old.z)>.001||Math.abs(rotation-((old.rotation%360)+360)%360)>.001))throw new Error('固定設備不能移動。');
-  // Polygon rooms: rotated corners inside and no edge spanning a notch.
-  // Rectangle rooms keep the exact previous bounds check.
-  if(poly){if(!itemInPolygon(item,poly))throw new Error('家具超出房間邊界。');}
-  else{const b=itemBounds(item);if(Math.abs(item.x)+b.w/2>project.room.width/2+.0001||Math.abs(item.z)+b.d/2>project.room.depth/2+.0001)throw new Error('家具超出房間邊界。');}
-  return item;});
- for(let i=0;i<items.length;i++)for(let j=i+1;j<items.length;j++)if(overlaps(items[i],items[j]))throw new Error('家具占地重疊。');
- for(const o of layoutOpenings(project.room).filter(o=>o.kind==='door')){const horizontal=['top','bottom'].includes(o.edge),length=horizontal?project.room.width:project.room.depth,reach=Math.max(.8,MOBILITY_PROFILES[config.profile].width),along=(o.offset+o.width/2-.5)*length;const zone={type:'door',x:horizontal?along:(o.edge==='left'?-1:1)*(project.room.width/2-reach/2),z:horizontal?(o.edge==='top'?-1:1)*(project.room.depth/2-reach/2):along,w:horizontal?o.width*length:reach,d:horizontal?reach:o.width*length,rotation:0};
-  // Polygon rooms: a door zone whose centre falls in a notch is not a door
-  // opening into this room (openings still reference bounding-rect edges),
-  // so it does not reserve floor area. Furniture is already inside the
-  // polygon, so an enforced zone only ever bites on real floor.
-  if(poly&&!pointInPolygon([zone.x,zone.z],poly))continue;
-  if(items.some(i=>overlaps(i,zone)))throw new Error('門口通行區被家具阻擋。');}
+ return layoutOpenings(project.room).filter(o=>o.kind==='door').map(o=>{
+  const horizontal=['top','bottom'].includes(o.edge);
+  const length=horizontal?project.room.width:project.room.depth;
+  const reach=Math.max(.8,(MOBILITY_PROFILES[config.profile]||MOBILITY_PROFILES.senior).width);
+  const along=(o.offset+o.width/2-.5)*length;
+  return {type:'door',
+   x:horizontal?along:(o.edge==='left'?-1:1)*(project.room.width/2-reach/2),
+   z:horizontal?(o.edge==='top'?-1:1)*(project.room.depth/2-reach/2):along,
+   w:horizontal?o.width*length:reach,d:horizontal?reach:o.width*length,rotation:0};
+ // Polygon rooms: a door zone whose centre falls in a notch is not a door
+ // opening into this room (openings still reference bounding-rect edges),
+ // so it does not reserve floor area. Furniture is already inside the
+ // polygon, so an enforced zone only ever bites on real floor.
+ }).filter(zone=>!poly||pointInPolygon([zone.x,zone.z],poly));
+}
+export function layoutViolations(project,items,config,reference=project.items){
+ const poly=roomPolygon(project.room);
+ const violations=[];
+ const refById=new Map(reference.map(i=>[i.id,i]));
+ for(const item of items){
+  const old=refById.get(item.id);
+  const rotation=((item.rotation%360)+360)%360;
+  if(old&&(old.locked||FIXED_TYPES.has(old.type))
+   &&(Math.hypot(item.x-old.x,item.z-old.z)>.001
+    ||Math.abs(rotation-((old.rotation%360)+360)%360)>.001))
+   violations.push({kind:'fixed',ids:[item.id],
+    amount:Math.hypot(item.x-old.x,item.z-old.z)+.1,message:'固定設備不能移動。'});
+  if(poly){
+   if(!itemInPolygon(item,poly)){
+    const out=itemCorners(item).filter(p=>!pointInPolygon(p,poly))
+     .map(p=>polygonDistance(p,poly));
+    violations.push({kind:'bounds',ids:[item.id],
+     amount:(out.length?Math.max(...out):.1)+.02,message:'家具超出房間邊界。'});
+   }
+  }else{
+   const b=itemBounds(item);
+   const excess=Math.max(Math.abs(item.x)+b.w/2-project.room.width/2,
+    Math.abs(item.z)+b.d/2-project.room.depth/2);
+   if(excess>.0001)violations.push({kind:'bounds',ids:[item.id],
+    amount:excess,message:'家具超出房間邊界。'});
+  }
+ }
+ for(let i=0;i<items.length;i++)for(let j=i+1;j<items.length;j++){
+  const {depth,axis}=overlapDepth(items[i],items[j]);
+  if(depth>1e-6)violations.push({kind:'overlap',ids:[items[i].id,items[j].id],
+   amount:depth,axis,message:'家具占地重疊。'});
+ }
+ for(const zone of doorZonesFor(project,config)){
+  for(const item of items){
+   const {depth,axis}=overlapDepth(item,zone);
+   if(depth>1e-6)violations.push({kind:'door',ids:[item.id],zone,
+    amount:depth,axis,message:'門口通行區被家具阻擋。'});
+  }
+ }
  // Wall-facing storage and seating must retain their use direction.
- for(const item of items){const old=project.items.find(i=>i.id===item.id);if(['bed','cabinet','bookshelf','desk','wardrobe'].includes(item.type)){const f=furnitureFront(item.rotation),front=[item.x+f.x*(item.d/2+.3),item.z+f.z*(item.d/2+.3)];
+ for(const item of items){
+  const old=refById.get(item.id);
+  if(['bed','cabinet','bookshelf','desk','wardrobe'].includes(item.type)){
+   const f=furnitureFront(item.rotation);
+   const front=[item.x+f.x*(item.d/2+.3),item.z+f.z*(item.d/2+.3)];
    // Polygon: the front point must be inside the room and reachable from
    // the piece without crossing a notch wall (facing across a notch into
    // the other arm is still facing a wall).
    const frontOk=poly?pointInPolygon(front,poly)&&segmentInPolygon([item.x,item.z],front,poly)
     :Math.abs(front[0])<=project.room.width/2&&Math.abs(front[1])<=project.room.depth/2;
-   if(!frontOk)throw new Error('家具正面朝向牆壁，無法使用。');}
-  if(['chair','sofa'].includes(item.type)){const focus=items.find(i=>i.type==='desk'&&item.type==='chair')||items.find(i=>['table','dining'].includes(i.type));if(focus){const facing=i=>{const f=furnitureFront(i.rotation),d=Math.hypot(focus.x-i.x,focus.z-i.z);return d>.01?(f.x*(focus.x-i.x)+f.z*(focus.z-i.z))/d:1;};const oldFocus=project.items.find(i=>i.id===focus.id),oldDirection=furnitureFront(old.rotation),wasFacing=oldFocus&&(oldDirection.x*(oldFocus.x-old.x)+oldDirection.z*(oldFocus.z-old.z))>0;if(wasFacing&&facing(item)<.35)throw new Error('座位背對原有使用區。');}}}
+   if(!frontOk){
+    const outside=poly?(pointInPolygon(front,poly)?.15:polygonDistance(front,poly))
+     :Math.max(Math.abs(front[0])-project.room.width/2,
+       Math.abs(front[1])-project.room.depth/2);
+    violations.push({kind:'front',ids:[item.id],amount:.1+Math.max(0,outside),
+     message:'家具正面朝向牆壁，無法使用。'});
+   }
+  }
+  if(['chair','sofa'].includes(item.type)&&old){
+   const focus=seatFocus(item,items);
+   const oldFocus=focus&&refById.get(focus.id);
+   if(focus&&oldFocus){
+    const cosOf=(seat,at)=>{const f=furnitureFront(seat.rotation);
+     const d=Math.hypot(at.x-seat.x,at.z-seat.z);
+     return d>.01?(f.x*(at.x-seat.x)+f.z*(at.z-seat.z))/d:1;};
+    // Only a seat that was properly facing its focus is held to it; a
+    // marginal original angle (cos in (0,.35)) must not freeze the seat
+    // or condemn the untouched imported layout.
+    if(cosOf(old,oldFocus)>=.35&&cosOf(item,focus)<.35)
+     violations.push({kind:'facing',ids:[item.id,focus.id],
+      amount:(.35-cosOf(item,focus))*.3,message:'座位背對原有使用區。'});
+   }
+  }
+ }
+ return violations;
+}
+
+export function validateCandidate(project,placements,config){
+ if(!Array.isArray(placements)||placements.length!==project.items.length||new Set(placements.map(i=>i?.id)).size!==project.items.length)throw new Error('AI 必須保留每件家具，且不能重複。');
+ const ids=new Set(project.items.map(i=>i.id));if(placements.some(i=>!i||!ids.has(i.id)||!['x','z','rotation'].every(k=>Number.isFinite(i[k])&&Math.abs(i[k])<10000)||Object.keys(i).some(k=>!['id','x','z','rotation','reason'].includes(k))))throw new Error('AI 只能調整現有家具的位置與朝向。');
+ const items=project.items.map(old=>{const p=placements.find(p=>p.id===old.id);
+  return {...old,x:p.x,z:p.z,rotation:((p.rotation%360)+360)%360};});
+ const violations=layoutViolations(project,items,config,project.items);
+ if(violations.length)throw new Error(violations[0].message);
  return items;
 }
 
-// Arbitration uses the same effective (seat-access)口径 as the search, so a
-// candidate the search found better is not vetoed by the stricter raw口径
-// (e.g. a sofa whose coffee table occupies the raw front zone). Raw counts
-// are still reported. No verified effective improvement keeps the original.
+// Arbitration uses the same effective (access)口径 and the same validity
+// definition as the search, so a candidate the search found better is not
+// vetoed by a different口径. Improvements that count, in the open:
+//   - reachability gained (no previously reachable piece lost), whether
+//     or not the selected target itself opened yet;
+//   - an invalid original made valid (imported layouts often start
+//     illegal; fixing that is progress even before the target opens);
+//   - a shorter / fewer-turn target route when it was already open.
+// Raw counts are still reported. No verified improvement keeps the
+// original.
 export function chooseOptimization(project,candidates,config){
- const before=assessLayout(project,config);let best=null,rejected=0;
- for(const candidate of (Array.isArray(candidates)?candidates:[]).slice(0,3)){try{const items=validateCandidate(project,candidate.placements,config),after=assessLayout({...project,items},config);if(!after.target.ok||before.reachable.some(id=>!after.reachable.includes(id)))throw new Error('可達性未改善。');const gained=after.reachable.length-before.reachable.length,shorter=before.target.length-after.target.length,fewer=before.target.turns-after.target.turns;if(!gained&&before.target.ok&&!(shorter>.15||fewer>0&&shorter>=-.15))throw new Error('未取得可驗證的改善。');const changes=items.flatMap((i,n)=>Math.hypot(i.x-project.items[n].x,i.z-project.items[n].z)>.01||Math.abs(i.rotation-project.items[n].rotation)>.5?[{id:i.id,name:i.name||CATALOG[i.type].name,distance:Math.hypot(i.x-project.items[n].x,i.z-project.items[n].z),rotation:i.rotation,reason:String(candidate.placements.find(p=>p.id===i.id)?.reason||'讓出通道與家具正面使用空間。').slice(0,160)}]:[]);const score=gained*1000+(before.target.ok?shorter:100)+fewer*.12-changes.reduce((n,c)=>n+c.distance,0)*1;if(!best||score>best.score)best={items,after,changes,score};}catch{rejected++;}}
+ const before=assessLayout(project,config);
+ const beforeValid=layoutViolations(project,project.items,config,project.items).length===0;
+ let best=null,rejected=0;
+ for(const candidate of (Array.isArray(candidates)?candidates:[]).slice(0,3)){
+  try{
+   const items=validateCandidate(project,candidate.placements,config);
+   const after=assessLayout({...project,items},config);
+   if(before.reachable.some(id=>!after.reachable.includes(id)))
+    throw new Error('可達性未改善。');
+   const gained=after.reachable.length-before.reachable.length;
+   const targetOpened=!before.target.ok&&after.target.ok;
+   const madeValid=!beforeValid;
+   const shorter=before.target.length-after.target.length;
+   const fewer=before.target.turns-after.target.turns;
+   const routeBetter=before.target.ok&&after.target.ok
+    &&(shorter>.15||fewer>0&&shorter>=-.15);
+   if(!(gained>0||madeValid||routeBetter))throw new Error('未取得可驗證的改善。');
+   // Validity alone does not justify rearranging the whole room.
+   const totalMovement=items.reduce((sum,i,n)=>sum
+    +Math.hypot(i.x-project.items[n].x,i.z-project.items[n].z),0);
+   if(gained<=0&&!routeBetter
+    &&totalMovement>Math.max(2,project.items.length*.5))
+    throw new Error('未取得可驗證的改善。');
+   const improvement=gained>0?'reachability':madeValid?'validity':'route';
+   const changes=items.flatMap((i,n)=>Math.hypot(i.x-project.items[n].x,i.z-project.items[n].z)>.01||Math.abs(i.rotation-project.items[n].rotation)>.5?[{id:i.id,name:i.name||CATALOG[i.type].name,distance:Math.hypot(i.x-project.items[n].x,i.z-project.items[n].z),rotation:i.rotation,reason:String(candidate.placements.find(p=>p.id===i.id)?.reason||'讓出通道與家具正面使用空間。').slice(0,160)}]:[]);
+   const score=gained*1000+(targetOpened?100:0)+(madeValid?50:0)
+    +(before.target.ok?shorter:0)+fewer*.12
+    -changes.reduce((n,c)=>n+c.distance,0)*1;
+   if(!best||score>best.score)best={items,after,changes,score,improvement};
+  }catch{rejected++;}
+ }
  const metrics=m=>({reachable:m.reachable.length,rawReachable:m.rawReachable.length,total:m.total,target:m.target});
- return best?{improved:true,placements:best.items.map(({id,x,z,rotation})=>({id,x,z,rotation})),before:metrics(before),after:metrics(best.after),changes:best.changes,route:best.after.route,rejected}:{improved:false,before:metrics(before),after:metrics(before),changes:[],rejected,message:'未找到通過幾何檢查且更好的擺位，已保留原設計。可先移除多餘家具，或核對門位與尺寸。'};
+ return best
+  ?{improved:true,improvement:best.improvement,
+    placements:best.items.map(({id,x,z,rotation})=>({id,x,z,rotation})),
+    before:metrics(before),after:metrics(best.after),changes:best.changes,
+    route:best.after.route,rawRoute:best.after.rawRoute,rejected}
+  :{improved:false,before:metrics(before),after:metrics(before),changes:[],rejected,
+    message:'未找到通過幾何檢查且更好的擺位，已保留原設計。可先移除多餘家具，或核對門位與尺寸。'};
 }

@@ -4,34 +4,37 @@ import {validateOptimizationInput,chooseOptimization,FIXED_TYPES} from '../publi
 import {MOBILITY_PROFILES,roomArea} from '../public/circulation-domain.js';
 import {searchLayout} from '../public/layout-search.js';
 
-// Adaptive local-search budget. Cost per scored neighbour grows with the
-// number of route targets (one planCirculation each) and the grid size
-// (room area / step^2), so a fixed 500 iterations under-searches real
-// rooms (plan-test: a 6-piece living/dining room could not be repaired
-// through the API) while wasting CPU on settled small rooms.
+// Adaptive local-search budget. Scoring one neighbour now costs roughly
+// 1-6 ms even in a 10-target polygon room (batch route planning on a
+// shared grid/BFS; plan-test-v2 measured 35-70 ms when every target
+// re-planned separately, so the old iteration cap was unreachable inside
+// maxMs and deep search evaluated only 65-129 candidates). Iterations are
+// therefore raised so maxMs, not the iteration cap, is the binding limit
+// in real rooms; the cap only stops fast small rooms from searching far
+// past useful.
 //
 // Caps and basis: maxMs is the binding limit (searchLayout checks the wall
-// clock; the JS is synchronous so CPU time ~= wall time). The ceiling of
-// 4.5 s total across both stages stays well inside the Workers paid-plan
-// default 30 s CPU limit and bounds added response latency; the old fixed
-// 700 ms already exceeded the free-plan 10 ms CPU limit, so this endpoint
-// has always assumed a paid plan. Iterations are the secondary cap for
-// fast small rooms where maxMs would allow far more than useful.
+// clock before every evaluation with a reserve for final assessment, so
+// elapsed stays within budget; the JS is synchronous so CPU ~= wall). The
+// ceiling of 4.5 s total across both stages stays well inside the Workers
+// paid-plan default 30 s CPU limit and bounds added response latency; the
+// old fixed 700 ms already exceeded the free-plan 10 ms CPU limit, so this
+// endpoint has always assumed a paid plan.
 export function workerSearchBudget(body){
  const items=Array.isArray(body?.items)?body.items.length:0;
  const area=body?.room?roomArea(body.room):0;
  const clamp=(v,lo,hi)=>Math.max(lo,Math.min(hi,Math.round(v)));
  return {
   seed:7,
-  iterations:clamp(500+220*Math.max(0,items-2)+18*Math.max(0,area-12),500,2600),
+  iterations:clamp(800+350*Math.max(0,items-2)+30*Math.max(0,area-12),800,6000),
   maxMs:clamp(700+260*Math.max(0,items-2)+40*Math.max(0,area-12),700,4500),
   restarts:items<=4?2:3,
  };
 }
 // Kept for compatibility: the small-room floor of the adaptive budget.
-export const WORKER_SEARCH_OPTIONS={seed:7,iterations:500,maxMs:700,restarts:2};
+export const WORKER_SEARCH_OPTIONS={seed:7,iterations:800,maxMs:700,restarts:2};
 
-// Two-stage search: a quick pass (~35% of budget) first. When it finds no
+// Two-stage search: a quick pass (~20% of budget) first. When it finds no
 // improvement and the original is already fully reachable with the target
 // route open, the layout is settled and the deep pass is skipped (CPU
 // saved on the common no-op case). Otherwise a full-budget pass with a
@@ -40,15 +43,19 @@ function stagedSearch(body){
  const budget=workerSearchBudget(body);
  const quick=searchLayout(body,body.config,{
   ...budget,
-  iterations:Math.max(150,Math.round(budget.iterations*.35)),
-  maxMs:Math.max(250,Math.round(budget.maxMs*.35)),
+  iterations:Math.max(150,Math.round(budget.iterations*.2)),
+  maxMs:Math.max(250,Math.round(budget.maxMs*.2)),
  });
  const settled=!quick.improved
+  &&quick.before.valid
   &&quick.before.reachable>=quick.before.total
   &&quick.before.target?.ok;
  if(settled)return {search:quick,budget,stages:1};
- const deep=searchLayout(body,body.config,{...budget,seed:11,
-  maxMs:Math.max(250,budget.maxMs-quick.elapsedMs)});
+ // Reserve time for chooseOptimization arbitration after the search so
+ // the whole local path, not just the search, respects the budget.
+ const deepMs=budget.maxMs-quick.elapsedMs-150;
+ if(deepMs<200)return {search:quick,budget,stages:1};
+ const deep=searchLayout(body,body.config,{...budget,seed:11,maxMs:deepMs});
  const search=deep.improved&&(!quick.improved||deep.after.score>=quick.after.score)
   ?deep:quick;
  return {search,budget,stages:2};
@@ -67,7 +74,7 @@ export async function optimizeLayout(body,env){
  let searchCandidate=null,searchInfo=null;
  try{
   const {search,budget,stages}=stagedSearch(body);
-  searchInfo={iterations:budget.iterations,maxMs:budget.maxMs,restarts:budget.restarts,stages,evaluated:search.evaluated,improved:search.improved};
+  searchInfo={iterations:budget.iterations,maxMs:budget.maxMs,restarts:budget.restarts,stages,evaluated:search.evaluated,elapsedMs:search.elapsedMs,improved:search.improved};
   if(search.improved){const reasons=new Map(search.changes.map(c=>[c.id,c.reason]));searchCandidate={placements:search.placements.map(p=>({...p,reason:reasons.get(p.id)||'搜尋優化：改善可達性/動線與家具間距評分。'}))};}
  }catch{searchCandidate=null;}
  let aiCandidates=null,aiError=null;
