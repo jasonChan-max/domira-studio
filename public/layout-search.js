@@ -22,8 +22,12 @@
 // redefines what the circulation checker itself says.
 
 import {CATALOG, itemBounds, layoutOpenings, furnitureFront, clearanceMetrics} from './domain.js';
-import {MOBILITY_PROFILES, planCirculation} from './circulation-domain.js';
-import {FIXED_TYPES, routeTargets, validateCandidate, assessLayout} from './layout-optimization.js';
+import {MOBILITY_PROFILES, roomPolygon, polygonBounds, pointInPolygon, polygonDistance, itemInPolygon, itemPolygonDistance, rayPolygonDistance, pointClearance} from './circulation-domain.js';
+import {FIXED_TYPES, routeTargets, validateCandidate, assessLayout, seatAccessRoute, companionsOf, edgeGap} from './layout-optimization.js';
+
+// Seat-access口径 lives in layout-optimization.js so search scoring and
+// chooseOptimization arbitration share it; re-exported for existing callers.
+export {seatAccessRoute, companionsOf};
 
 // Every weight carries its basis: 法規 (cited rule), 經驗 (design convention
 // already used elsewhere in the repo), or 校準 (checked against the real
@@ -69,6 +73,14 @@ export const SCORE_WEIGHTS = {
   // Movement from the original layout, per metre (plus rotation below).
   // 經驗: prefer the least disruptive good layout, as chooseOptimization.
   movement: -3,
+  // Trust region: per-item movement beyond the soft cap (default 1.2 m,
+  // see scoreLayout options.trustRegion) is penalised quadratically, so
+  // winning one more reachable front (+100) can still justify a ~2-3 m
+  // move, but rearranging the whole room to farm soft points cannot.
+  // 經驗 (plan-test: -3/m alone let the search move pieces 15 m in total).
+  // In searchLayout this term only ranks the final best layout; annealing
+  // acceptance uses the unpenalised score so exploration is not blocked.
+  movementExcess: -20, // per m^2 beyond the soft cap
   rotationChange: -0.04, // per degree
   // Hard-invalid layout (overlap / out of bounds / door zone / fixed moved)
   // when scoring standalone; search never accepts these as final.
@@ -90,6 +102,7 @@ export const SCORE_BASIS = {
   bedSide: '經驗（CLEARANCE_RULES bedSide 0.6m）',
   storageFront: '經驗：櫃門開啟與取物淨空 0.6m',
   movement: '經驗：同等品質下少搬動',
+  movementExcess: '經驗：單件搬動信任域，超出軟上限（預設 1.2m）平方懲罰，避免為刷分大搬',
   rotationChange: '經驗：同等品質下少轉向',
   invalid: '硬約束：validateCandidate 不通過',
 };
@@ -101,14 +114,11 @@ const STORAGE_TYPES = new Set(['wardrobe', 'cabinet', 'bookshelf']);
 
 const clamp01 = v => Math.max(0, Math.min(1, v));
 
-// Axis-aligned edge gap between two rotated footprints (bounds approximation,
-// same convention as domain.js gapBetween).
-function edgeGap(a, b) {
-  const ab = itemBounds(a), bb = itemBounds(b);
-  return Math.max(Math.abs(a.x - b.x) - (ab.w + bb.w) / 2, Math.abs(a.z - b.z) - (ab.d + bb.d) / 2);
-}
-
-function wallDistance(item, room) {
+// Distance from footprint to the nearest wall. Polygon rooms measure to the
+// nearest polygon edge (including re-entrant notch walls); rectangle rooms
+// keep the exact previous formula.
+function wallDistance(item, room, poly) {
+  if (poly) return itemPolygonDistance(item, poly);
   const b = itemBounds(item);
   return Math.min(
     item.x - b.w / 2 + room.width / 2,
@@ -118,37 +128,9 @@ function wallDistance(item, room) {
   );
 }
 
-// Tables sitting in front of a seat within reach distance: these are the
-// companion pieces whose presence must not make the seat "unreachable".
-function companionsOf(seat, items) {
-  const f = furnitureFront(seat.rotation || 0);
-  return items.filter(i => COMPANION_TYPES.has(i.type) && i.id !== seat.id)
-    .filter(i => {
-      const dx = i.x - seat.x, dz = i.z - seat.z;
-      const along = dx * f.x + dz * f.z;
-      const side = Math.abs(-dx * f.z + dz * f.x);
-      return along > 0 && edgeGap(seat, i) < 0.9 && side < (seat.w + i.w) / 2;
-    });
-}
-
-// Route to one target with the seat-access口径 applied. Returns the raw
-// planCirculation result plus, for seats blocked only by a companion table,
-// the adjusted route.
-export function seatAccessRoute(project, config, targetId) {
-  const raw = planCirculation(project, {...config, targetId});
-  if (raw.ok) return {raw, effective: raw, adjusted: false};
-  const target = project.items.find(i => i.id === targetId);
-  if (!target || !SEAT_TYPES.has(target.type)) return {raw, effective: raw, adjusted: false};
-  const companions = companionsOf(target, project.items);
-  if (!companions.length) return {raw, effective: raw, adjusted: false};
-  const ids = new Set(companions.map(i => i.id));
-  const reduced = {...project, items: project.items.filter(i => !ids.has(i.id))};
-  const adjusted = planCirculation(reduced, {...config, targetId});
-  return {raw, effective: adjusted.ok ? adjusted : raw, adjusted: adjusted.ok, companionIds: [...ids]};
-}
-
 function doorZones(project, config) {
   const profile = MOBILITY_PROFILES[config.profile] || MOBILITY_PROFILES.senior;
+  const poly = roomPolygon(project.room);
   return layoutOpenings(project.room).filter(o => o.kind === 'door').map(o => {
     const horizontal = ['top', 'bottom'].includes(o.edge);
     const length = horizontal ? project.room.width : project.room.depth;
@@ -162,20 +144,23 @@ function doorZones(project, config) {
       d: horizontal ? reach : o.width * length,
       rotation: 0,
     };
-  });
+  // Same polygon rule as validateCandidate: a zone centred in a notch is
+  // not a door opening into this room.
+  }).filter(zone => !poly || pointInPolygon([zone.x, zone.z], poly));
 }
 
 // Score a layout. Higher is better. `reference` (original items) enables the
 // movement penalty; without it movement terms are zero, which is how real
 // layouts are scored for calibration.
-export function scoreLayout(project, config, {weights = {}, reference = null} = {}) {
+export function scoreLayout(project, config, {weights = {}, reference = null, trustRegion = {}} = {}) {
+  const softCap = trustRegion.softCap ?? 1.2;
   const w = {...SCORE_WEIGHTS, ...weights};
   const items = project.items;
   const components = {};
   const add = (key, value) => { components[key] = (components[key] || 0) + value; };
 
   // Reachability with seat-access口径; raw results kept in metrics.
-  const targets = routeTargets(items);
+  const targets = routeTargets(items, config.targetId);
   const routes = targets.map(i => ({id: i.id, type: i.type, ...seatAccessRoute(project, config, i.id)}));
   const reachable = routes.filter(r => r.effective.ok).map(r => r.id);
   const rawReachable = routes.filter(r => r.raw.ok).map(r => r.id);
@@ -187,9 +172,27 @@ export function scoreLayout(project, config, {weights = {}, reference = null} = 
     add('routeTurn', (targetRoute.effective.turns || 0) * w.routeTurn);
   }
 
-  // Clearance bands.
+  // Clearance bands. clearanceMetrics is rectangle-based; for polygon
+  // rooms cap it by a coarse sampled estimate inside the polygon so a
+  // notch is not counted as walkable/turning space (approximation: grid
+  // step 0.25 m, clearance = min(wall distance, furniture clearance)).
   const profile = MOBILITY_PROFILES[config.profile] || MOBILITY_PROFILES.senior;
-  const {run, square} = clearanceMetrics(items, project.room);
+  const poly = roomPolygon(project.room);
+  let {run, square} = clearanceMetrics(items, project.room);
+  if (poly) {
+    const bounds = polygonBounds(poly), obstacles = items.filter(i => i.type !== 'rug');
+    let maxClear = 0;
+    for (let x = bounds.minX + .125; x < bounds.maxX; x += .25)
+      for (let z = bounds.minZ + .125; z < bounds.maxZ; z += .25) {
+        const p = [x, z];
+        if (!pointInPolygon(p, poly)) continue;
+        const clear = Math.min(polygonDistance(p, poly),
+          ...obstacles.map(i => pointClearance(p, i)), Infinity);
+        if (clear > maxClear) maxClear = clear;
+      }
+    run = Math.min(run, Math.round(2 * maxClear * 100) / 100);
+    square = Math.min(square, Math.round(2 * maxClear / Math.SQRT2 * 100) / 100);
+  }
   add('walkwayShortfall', Math.max(0, profile.width - run) * w.walkwayShortfall);
   const turningTarget = config.profile === 'wheelchair' ? 1.5 : 1.2;
   add('turningShortfall', Math.max(0, turningTarget - square) * w.turningShortfall);
@@ -203,7 +206,7 @@ export function scoreLayout(project, config, {weights = {}, reference = null} = 
   // Facing, wall adjacency, spacing bands.
   for (const item of items) {
     if (WALL_TYPES.has(item.type)) {
-      add('wallAdjacency', w.wallAdjacency * clamp01(1 - Math.max(0, wallDistance(item, project.room)) / 0.6));
+      add('wallAdjacency', w.wallAdjacency * clamp01(1 - Math.max(0, wallDistance(item, project.room, poly)) / 0.6));
     }
     if (SEAT_TYPES.has(item.type)) {
       // Sofas only score facing/gap against a table actually in front of
@@ -233,11 +236,23 @@ export function scoreLayout(project, config, {weights = {}, reference = null} = 
       }
     }
     if (item.type === 'bed') {
-      const b = itemBounds(item);
-      const side = Math.max(
-        item.x - b.w / 2 + project.room.width / 2,
-        project.room.width / 2 - (item.x + b.w / 2),
-      );
+      let side;
+      if (poly) {
+        // Ray from each bed-side midpoint outward to the nearest wall.
+        const f = furnitureFront(item.rotation || 0);
+        const right = {x: f.z, z: -f.x};
+        side = Math.max(...[1, -1].map(sign => {
+          const p = [item.x + sign * right.x * item.w / 2, item.z + sign * right.z * item.w / 2];
+          const dist = rayPolygonDistance(p, [sign * right.x, sign * right.z], poly);
+          return Number.isFinite(dist) ? dist : 0;
+        }));
+      } else {
+        const b = itemBounds(item);
+        side = Math.max(
+          item.x - b.w / 2 + project.room.width / 2,
+          project.room.width / 2 - (item.x + b.w / 2),
+        );
+      }
       add('bedSide', Math.max(0, 0.6 - side) * w.bedSide);
     }
     if (STORAGE_TYPES.has(item.type)) {
@@ -245,10 +260,12 @@ export function scoreLayout(project, config, {weights = {}, reference = null} = 
       const front = {x: item.x + f.x * (item.d / 2 + 0.3), z: item.z + f.z * (item.d / 2 + 0.3)};
       const blocked = items.some(i => i.id !== item.id && i.type !== 'rug'
         && Math.abs(front.x - i.x) < itemBounds(i).w / 2 && Math.abs(front.z - i.z) < itemBounds(i).d / 2);
-      const toWall = Math.min(
-        project.room.width / 2 - Math.abs(front.x),
-        project.room.depth / 2 - Math.abs(front.z),
-      );
+      const toWall = poly
+        ? Math.min(0.3, (() => { const dist = rayPolygonDistance([front.x, front.z], [f.x, f.z], poly); return Number.isFinite(dist) ? dist : 0; })())
+        : Math.min(
+          project.room.width / 2 - Math.abs(front.x),
+          project.room.depth / 2 - Math.abs(front.z),
+        );
       add('storageFront', Math.max(0, 0.3 - toWall) * w.storageFront + (blocked ? w.storageFront * 0.3 : 0));
     }
   }
@@ -259,7 +276,10 @@ export function scoreLayout(project, config, {weights = {}, reference = null} = 
     for (const item of items) {
       const old = byId.get(item.id);
       if (!old) continue;
-      add('movement', Math.hypot(item.x - old.x, item.z - old.z) * w.movement);
+      const moved = Math.hypot(item.x - old.x, item.z - old.z);
+      add('movement', moved * w.movement);
+      const excess = Math.max(0, moved - softCap);
+      if (excess) add('movementExcess', excess * excess * w.movementExcess);
       let rot = Math.abs(((item.rotation - old.rotation) % 360 + 360) % 360);
       if (rot > 180) rot = 360 - rot;
       add('rotationChange', rot * w.rotationChange);
@@ -322,27 +342,45 @@ function placementsOf(items) {
   return items.map(({id, x, z, rotation}) => ({id, x, z, rotation}));
 }
 
-function clampToRoom(item, room) {
+function clampToRoom(item, room, poly, anchor) {
   const b = itemBounds(item);
   const clampAxis = (v, lo, hi) => lo > hi ? 0 : Math.max(lo, Math.min(hi, v));
-  return {
+  const clamped = {
     ...item,
     x: clampAxis(item.x, -room.width / 2 + b.w / 2, room.width / 2 - b.w / 2),
     z: clampAxis(item.z, -room.depth / 2 + b.d / 2, room.depth / 2 - b.d / 2),
   };
+  if (!poly || itemInPolygon(clamped, poly)) return clamped;
+  // Polygon room: pull back toward the pre-move position (anchor) until
+  // the footprint fits inside. If the anchor itself was outside (invalid
+  // original), keep the bbox-clamped position and let validation reject.
+  const anchorItem = {...clamped, x: anchor.x, z: anchor.z};
+  if (!itemInPolygon(anchorItem, poly)) return clamped;
+  let lo = 0, hi = 1;
+  for (let n = 0; n < 24; n++) {
+    const mid = (lo + hi) / 2;
+    const trial = {...clamped,
+      x: anchor.x + (clamped.x - anchor.x) * mid,
+      z: anchor.z + (clamped.z - anchor.z) * mid};
+    if (itemInPolygon(trial, poly)) lo = mid; else hi = mid;
+  }
+  return {...clamped,
+    x: anchor.x + (clamped.x - anchor.x) * lo,
+    z: anchor.z + (clamped.z - anchor.z) * lo};
 }
 
 // One neighbour move. Scale shrinks with temperature so late moves polish.
-function neighbour(items, room, rng, temperature) {
+function neighbour(items, room, rng, temperature, poly) {
   const candidates = items.map((item, index) => movable(item) ? index : -1).filter(i => i >= 0);
   if (!candidates.length) return items;
   // Decor pieces move rarely: shifting a plant across the room to win a
   // route point is not a design improvement a user would accept.
-  const weightOf = i => ['plant', 'lamp'].includes(items[i].type) ? 0.35 : 1;
+  const weightOf = i => ['plant', 'lamp', 'stool'].includes(items[i].type) ? 0.35 : 1;
   let pick = rng() * candidates.reduce((sum, i) => sum + weightOf(i), 0);
   let index = candidates[candidates.length - 1];
   for (const i of candidates) { pick -= weightOf(i); if (pick <= 0) { index = i; break; } }
-  const item = {...items[index]};
+  const anchor = items[index];
+  const item = {...anchor};
   const roll = rng();
   const scale = 0.08 + temperature * 0.9;
   if (roll < 0.55) {
@@ -350,15 +388,32 @@ function neighbour(items, room, rng, temperature) {
     item.x += (rng() + rng() + rng() - 1.5) * scale;
     item.z += (rng() + rng() + rng() - 1.5) * scale;
   } else if (roll < 0.72) {
-    // Snap toward a random wall, keeping the along-wall coordinate.
-    const b = itemBounds(item);
-    const wall = Math.floor(rng() * 4);
-    if (wall === 0) item.z = -room.depth / 2 + b.d / 2;
-    else if (wall === 1) item.z = room.depth / 2 - b.d / 2;
-    else if (wall === 2) item.x = -room.width / 2 + b.w / 2;
-    else item.x = room.width / 2 - b.w / 2;
-    item.x += (rng() - 0.5) * scale;
-    item.z += (rng() - 0.5) * scale;
+    if (poly) {
+      // Snap toward a random polygon edge (notch walls included): centre
+      // on a random point of the edge, offset inward by the footprint's
+      // support radius along the edge normal.
+      const edge = Math.floor(rng() * poly.length);
+      const a = poly[edge], b = poly[(edge + 1) % poly.length];
+      const ex = b[0] - a[0], ez = b[1] - a[1], len = Math.hypot(ex, ez) || 1;
+      let nx = -ez / len, nz = ex / len;
+      const t = rng();
+      const px = a[0] + ex * t, pz = a[1] + ez * t;
+      if (!pointInPolygon([px + nx * .05, pz + nz * .05], poly)) { nx = -nx; nz = -nz; }
+      const bounds = itemBounds(item);
+      const support = Math.abs(nx) * bounds.w / 2 + Math.abs(nz) * bounds.d / 2;
+      item.x = px + nx * support + (rng() - 0.5) * scale;
+      item.z = pz + nz * support + (rng() - 0.5) * scale;
+    } else {
+      // Snap toward a random wall, keeping the along-wall coordinate.
+      const b = itemBounds(item);
+      const wall = Math.floor(rng() * 4);
+      if (wall === 0) item.z = -room.depth / 2 + b.d / 2;
+      else if (wall === 1) item.z = room.depth / 2 - b.d / 2;
+      else if (wall === 2) item.x = -room.width / 2 + b.w / 2;
+      else item.x = room.width / 2 - b.w / 2;
+      item.x += (rng() - 0.5) * scale;
+      item.z += (rng() - 0.5) * scale;
+    }
   } else if (roll < 0.9) {
     const steps = [-90, -45, -15, 15, 45, 90];
     item.rotation = ((item.rotation + steps[Math.floor(rng() * steps.length)]) % 360 + 360) % 360;
@@ -369,7 +424,7 @@ function neighbour(items, room, rng, temperature) {
     item.z += (rng() - 0.5) * scale * 0.5;
   }
   const next = items.slice();
-  next[index] = clampToRoom(item, room);
+  next[index] = clampToRoom(item, room, poly, anchor);
   return next;
 }
 
@@ -379,6 +434,7 @@ function neighbour(items, room, rng, temperature) {
 //   maxMs       wall-clock budget (default 2500); whichever hits first stops
 //   restarts    random-restart kicks from the original layout (default 3)
 //   weights     partial SCORE_WEIGHTS override
+//   trustRegion {softCap} per-item soft movement cap in metres (default 1.2)
 // Returns the chooseOptimization shape plus score diagnostics. When nothing
 // valid beats the original, improved=false and the original is preserved.
 export function searchLayout(project, config, options = {}) {
@@ -388,13 +444,15 @@ export function searchLayout(project, config, options = {}) {
     maxMs = 2500,
     restarts = 3,
     weights = {},
+    trustRegion = {},
   } = options;
   const rng = seededRng(seed);
   const started = Date.now();
   const reference = project.items;
   // Coarser grid while searching; final metrics use the default step.
   const searchConfig = {...config, step: config.step ?? 0.15};
-  const evaluate = items => scoreLayout({...project, items}, searchConfig, {weights, reference});
+  const poly = roomPolygon(project.room);
+  const evaluate = items => scoreLayout({...project, items}, searchConfig, {weights, reference, trustRegion});
 
   const before = evaluate(reference);
   let best = before.valid ? {items: reference, result: before} : null;
@@ -408,7 +466,7 @@ export function searchLayout(project, config, options = {}) {
     // Kick: perturb a few movable pieces so restarts explore differently.
     if (restart > 0) {
       const kicks = 2 + Math.floor(rng() * 3);
-      for (let k = 0; k < kicks; k++) current = neighbour(current, project.room, rng, 1);
+      for (let k = 0; k < kicks; k++) current = neighbour(current, project.room, rng, 1, poly);
     }
     let currentResult = evaluate(current);
     evaluated++;
@@ -418,11 +476,14 @@ export function searchLayout(project, config, options = {}) {
     for (let step = 0; step < perRestart; step++) {
       if ((step & 63) === 0 && Date.now() - started > maxMs) break outer;
       const temperature = 1 - step / perRestart;
-      const candidate = neighbour(current, project.room, rng, temperature);
+      const candidate = neighbour(current, project.room, rng, temperature, poly);
       const result = evaluate(candidate);
       evaluated++;
       if (!result.valid) { rejected++; continue; }
-      const delta = result.score - currentResult.score;
+      // Acceptance explores on the score without the trust-region term;
+      // `best` below is ranked by the full (penalised) score.
+      const explore = r => r.score - (r.components.movementExcess || 0);
+      const delta = explore(result) - explore(currentResult);
       const accept = delta >= 0 || rng() < Math.exp(delta / (2 + temperature * 18));
       if (accept) {
         current = candidate;
@@ -479,6 +540,7 @@ export function searchLayout(project, config, options = {}) {
     before: metricsOf(before),
     after: {...metricsOf(best.result), rawAssess: {
       reachable: afterFull.reachable.length,
+      rawReachable: afterFull.rawReachable.length,
       total: afterFull.total,
       target: afterFull.target,
     }},
