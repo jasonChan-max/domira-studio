@@ -16,3 +16,10 @@
 .plan-tools label:not([hidden]){display:flex;gap:8px;align-items:center;font-size:var(--domira-font-size-13)}
 .plan-tools input[type=range]{width:120px;accent-color:var(--domira-color-primary)}
 .plan-tools [hidden],.plan-stage [hidden]{display:none}
+
+.demo-guide{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px 20px;border-bottom:1px solid var(--domira-color-border-alpha-8);background:linear-gradient(110deg,var(--domira-color-background-alpha-5),var(--domira-color-background-alpha-2));font-size:var(--domira-font-size-12);color:var(--domira-color-ink)}
+.demo-guide[hidden]{display:none}
+.demo-guide-actions{display:flex;gap:7px;flex-wrap:wrap;margin-left:auto}
+.demo-guide-actions button{font-size:var(--domira-font-size-11);color:var(--domira-color-ink);background:var(--domira-cover-color-43);border:1px solid var(--domira-color-border-alpha-14);padding:8px 11px;border-radius:var(--domira-radius-control);cursor:pointer;transition:transform .18s ease,box-shadow .18s ease}
+.demo-guide-actions button:hover{transform:translateY(-1px);box-shadow:0 6px 18px var(--domira-color-ink-alpha-9)}
+@media(prefers-reduced-motion:reduce){.demo-guide-actions button{transition:none}.demo-guide-actions button:hover{transform:none}}
