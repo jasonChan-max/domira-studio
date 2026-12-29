@@ -26,8 +26,8 @@
 // pass validateCandidate exactly.
 
 import {CATALOG, itemBounds, furnitureFront, clearanceMetrics, rotationToward} from './domain.js';
-import {MOBILITY_PROFILES, roomPolygon, polygonBounds, pointInPolygon, polygonDistance, itemInPolygon, itemCorners, itemPolygonDistance, rayPolygonDistance, pointClearance} from './circulation-domain.js';
-import {FIXED_TYPES, routeTargets, validateCandidate, assessLayout, assessRoutes, layoutViolations, seatAccessRoute, seatFocus, companionsOf, accessPointsFor, doorZonesFor, edgeGap} from './layout-optimization.js';
+import {MOBILITY_PROFILES, roomPolygon, polygonBounds, pointInPolygon, polygonDistance, itemInPolygon, itemCorners, itemPolygonDistance, rayPolygonDistance, pointClearance, isCircle, circleRadius, isTvScreen} from './circulation-domain.js';
+import {FIXED_TYPES, routeTargets, validateCandidate, assessLayout, assessRoutes, layoutViolations, layoutViolationsDetailed, layoutDiagnostics, improvementReason, noImprovementMessage, seatAccessRoute, seatFocus, companionsOf, accessPointsFor, doorZonesFor, edgeGap} from './layout-optimization.js';
 
 // Access口径 lives in layout-optimization.js so search scoring and
 // chooseOptimization arbitration share it; re-exported for existing callers.
@@ -63,6 +63,9 @@ export const SCORE_WEIGHTS = {
   doorMargin: -20,
   // Seat facing its focus (table/desk), per unit of facing cosine. 經驗.
   facing: 8,
+  // Sofa facing a tv_screen and the screen facing back, per unit of the
+  // mean facing cosine (only when a tv_screen is present). 經驗.
+  tvFacing: 6,
   // Wall-adjacency bonus for pieces that belong against a wall, decaying
   // with distance. 校準: high-confidence real rooms put sofa/bed/wardrobe/
   // cabinet backs on walls almost without exception.
@@ -118,6 +121,7 @@ export const SCORE_BASIS = {
   turningShortfall: '法規（輪椅迴旋 1.5m《設計手冊》）；非輪椅檔為軟性目標',
   doorMargin: '經驗：門前淨空在硬性區之外再留餘量',
   facing: '經驗：座位朝向使用焦點（桌/書桌）',
+  tvFacing: '經驗：沙發朝向電視屏且屏面朝向沙發（僅在有 tv_screen 時計分）',
   wallAdjacency: '真實數據校準：東湖/南沙高置信房間中沙發/床/衣櫃/櫃體幾乎都靠牆',
   sofaTableGap: '經驗（CLEARANCE_RULES 0.3–0.4m，放寬至 0.45m）+ 真實數據校準',
   chairGap: '經驗+校準：椅子塞入桌下（-0.30m）至拉出（+0.45m）為正常帶，帶外扣分',
@@ -144,7 +148,9 @@ const clamp01 = v => Math.max(0, Math.min(1, v));
 // keep the exact previous formula.
 function wallDistance(item, room, poly) {
   if (poly) return itemPolygonDistance(item, poly);
-  const b = itemBounds(item);
+  const b = isCircle(item)
+    ? {w: circleRadius(item) * 2, d: circleRadius(item) * 2}
+    : itemBounds(item);
   return Math.min(
     item.x - b.w / 2 + room.width / 2,
     room.width / 2 - (item.x + b.w / 2),
@@ -225,7 +231,8 @@ export function scoreLayout(project, config, {weights = {}, reference = null, tr
   let {run, square} = clearanceMetrics(items, project.room);
   if (poly) {
     const obstacles = items.filter(i => i.type !== 'rug')
-      .map(i => { const b = itemBounds(i); return {i,
+      .map(i => { const b = isCircle(i)
+        ? {w: circleRadius(i) * 2, d: circleRadius(i) * 2} : itemBounds(i); return {i,
         minX: i.x - b.w / 2, maxX: i.x + b.w / 2,
         minZ: i.z - b.d / 2, maxZ: i.z + b.d / 2}; });
     let maxClear = 0;
@@ -258,7 +265,8 @@ export function scoreLayout(project, config, {weights = {}, reference = null, tr
 
   // Facing, wall adjacency, spacing bands.
   for (const item of items) {
-    if (WALL_TYPES.has(item.type)) {
+    // A tv_screen belongs against a wall whatever carrier type it has.
+    if (WALL_TYPES.has(item.type) || isTvScreen(item)) {
       add('wallAdjacency', w.wallAdjacency * clamp01(1 - Math.max(0, wallDistance(item, project.room, poly)) / 0.6));
     }
     if (SEAT_TYPES.has(item.type)) {
@@ -282,6 +290,25 @@ export function scoreLayout(project, config, {weights = {}, reference = null, tr
           const outside = gap < -0.3 ? -0.3 - gap : gap > 0.45 ? gap - 0.45 : 0;
           add('chairGap', outside * w.chairGap);
         }
+      }
+    }
+    if (item.type === 'sofa') {
+      // Screen orientation: sofa facing the tv_screen and the screen
+      // face turned toward the sofa. Half weight each so a screen
+      // rotated to the wall scores badly even if the sofa faces its
+      // position. No tv_screen in the layout: term absent, old scores
+      // unchanged.
+      const tv = items.filter(i => isTvScreen(i))
+        .sort((a, b) => Math.hypot(a.x - item.x, a.z - item.z)
+          - Math.hypot(b.x - item.x, b.z - item.z))[0];
+      if (tv && Math.hypot(tv.x - item.x, tv.z - item.z) < 6) {
+        const f = furnitureFront(item.rotation || 0);
+        const tf = furnitureFront(tv.rotation || 0);
+        const dx = tv.x - item.x, dz = tv.z - item.z;
+        const dist = Math.hypot(dx, dz) || 1;
+        const cosSeat = (f.x * dx + f.z * dz) / dist;
+        const cosScreen = -(tf.x * dx + tf.z * dz) / dist;
+        add('tvFacing', w.tvFacing * (cosSeat + cosScreen) / 2);
       }
     }
     if (item.type === 'bed') {
@@ -308,7 +335,9 @@ export function scoreLayout(project, config, {weights = {}, reference = null, tr
       const f = furnitureFront(item.rotation || 0);
       const front = {x: item.x + f.x * (item.d / 2 + 0.3), z: item.z + f.z * (item.d / 2 + 0.3)};
       const blocked = items.some(i => i.id !== item.id && i.type !== 'rug'
-        && Math.abs(front.x - i.x) < itemBounds(i).w / 2 && Math.abs(front.z - i.z) < itemBounds(i).d / 2);
+        && (isCircle(i)
+          ? Math.hypot(front.x - i.x, front.z - i.z) < circleRadius(i)
+          : Math.abs(front.x - i.x) < itemBounds(i).w / 2 && Math.abs(front.z - i.z) < itemBounds(i).d / 2));
       const toWall = poly
         ? Math.min(0.3, (() => { const dist = rayPolygonDistance([front.x, front.z], [f.x, f.z], poly); return Number.isFinite(dist) ? dist : 0; })())
         : Math.min(
@@ -347,7 +376,7 @@ export function scoreLayout(project, config, {weights = {}, reference = null, tr
   // enforces as a hard gate on final output. It compares against the
   // *original* layout (locked pieces, seat-facing history), so pass the
   // reference when we have it.
-  const violations = layoutViolations(project, items, config, reference || items);
+  const {violations, tolerated} = layoutViolationsDetailed(project, items, config, reference || items);
   const valid = violations.length === 0;
   const invalidReason = valid ? null : violations[0].message;
   if (!valid) {
@@ -362,6 +391,13 @@ export function scoreLayout(project, config, {weights = {}, reference = null, tr
     components,
     valid,
     invalidReason,
+    // Added fields: graded violations + tolerated import offsets behind
+    // `valid`, so callers can tell a broken import from a good layout.
+    violationDetails: violations.map(v => ({kind: v.kind, ids: v.ids,
+      amount: Math.round(v.amount * 1000) / 1000,
+      ...(v.depth != null ? {depth: Math.round(v.depth * 1000) / 1000} : {}),
+      message: v.message})),
+    tolerated,
     metrics: {
       reachable: reachable.length,
       rawReachable: rawReachable.length,
@@ -401,7 +437,9 @@ function placementsOf(items) {
 }
 
 function clampToRoom(item, room, poly, anchor) {
-  const b = itemBounds(item);
+  const b = isCircle(item)
+    ? {w: circleRadius(item) * 2, d: circleRadius(item) * 2}
+    : itemBounds(item);
   const clampAxis = (v, lo, hi) => lo > hi ? 0 : Math.max(lo, Math.min(hi, v));
   const clamped = {
     ...item,
@@ -433,7 +471,7 @@ function neighbour(items, room, rng, temperature, poly) {
   if (!candidates.length) return items;
   // Decor pieces move rarely: shifting a plant across the room to win a
   // route point is not a design improvement a user would accept.
-  const weightOf = i => ['plant', 'lamp', 'stool'].includes(items[i].type) ? 0.35 : 1;
+  const weightOf = i => ['plant', 'lamp', 'stool'].includes(items[i].type) || isTvScreen(items[i]) ? 0.35 : 1;
   let pick = rng() * candidates.reduce((sum, i) => sum + weightOf(i), 0);
   let index = candidates[candidates.length - 1];
   for (const i of candidates) { pick -= weightOf(i); if (pick <= 0) { index = i; break; } }
@@ -457,13 +495,15 @@ function neighbour(items, room, rng, temperature, poly) {
       const t = rng();
       const px = a[0] + ex * t, pz = a[1] + ez * t;
       if (!pointInPolygon([px + nx * .05, pz + nz * .05], poly)) { nx = -nx; nz = -nz; }
-      const bounds = itemBounds(item);
-      const support = Math.abs(nx) * bounds.w / 2 + Math.abs(nz) * bounds.d / 2;
+      const support = isCircle(item) ? circleRadius(item)
+        : Math.abs(nx) * itemBounds(item).w / 2 + Math.abs(nz) * itemBounds(item).d / 2;
       item.x = px + nx * support + (rng() - 0.5) * scale;
       item.z = pz + nz * support + (rng() - 0.5) * scale;
     } else {
       // Snap toward a random wall, keeping the along-wall coordinate.
-      const b = itemBounds(item);
+      const b = isCircle(item)
+        ? {w: circleRadius(item) * 2, d: circleRadius(item) * 2}
+        : itemBounds(item);
       const wall = Math.floor(rng() * 4);
       if (wall === 0) item.z = -room.depth / 2 + b.d / 2;
       else if (wall === 1) item.z = room.depth / 2 - b.d / 2;
@@ -512,7 +552,7 @@ function corridorMove(project, items, config, unreachableIds, rng, poly) {
     const t = Math.max(0, Math.min(1, ((item.x - start[0]) * dx + (item.z - start[1]) * dz) / len2));
     const px = start[0] + dx * t, pz = start[1] + dz * t;
     const dist = Math.hypot(item.x - px, item.z - pz);
-    const reach = Math.hypot(item.w, item.d) / 2 + .45;
+    const reach = (isCircle(item) ? circleRadius(item) : Math.hypot(item.w, item.d) / 2) + .45;
     if (dist < reach && dist < blockerDist) {
       blocker = item;
       blockerDist = dist;
@@ -674,25 +714,116 @@ export function repairLayout(project, config, {reference = project.items, maxSte
     const old = byId.get(i.id);
     return sum + (old ? Math.hypot(i.x - old.x, i.z - old.z) : 0);
   }, 0);
-  return {items, steps, violations, moved};
+  return {items, steps, violations, moved,
+    deadlineHit: violations.length > 0 && steps < maxSteps && Date.now() >= deadline};
+}
+
+// Per-seed summary. `score`/`reachable` keep their historical meaning
+// (the returned after-metrics, i.e. the original's when not improved);
+// bestValidScore/bestSeenScore are added so a threshold failure still
+// shows how close the search got internally (plan-test-v4: seedResults
+// carried zero diagnostic information when the gate failed).
+function seedResultOf(result) {
+  return {
+    seed: result.seed,
+    iterations: result.iterationsRequested,
+    iterationsRun: result.iterationsRun,
+    evaluated: result.evaluated,
+    improved: result.improved,
+    score: result.after.score,
+    reachable: result.after.reachable,
+    total: result.after.total,
+    truncated: result.truncated,
+    bestValidScore: result.diagnostics?.bestValidScore ?? null,
+    bestSeenScore: result.diagnostics?.bestSeenScore ?? null,
+    reason: result.diagnostics?.reason ?? null,
+  };
 }
 
 // Search for a better layout. Options:
 //   seed        deterministic RNG seed (default 1)
-//   iterations  hard cap on scored neighbours (default 1500)
-//   maxMs       wall-clock budget (default 2500); whichever hits first stops.
-//               Checked before every evaluation with a reserve for the
-//               final assessment, so elapsedMs stays within maxMs plus
-//               at most one evaluation already in flight when the budget
-//               was set below a single evaluation's cost.
-//   restarts    random-restart kicks from the (repaired) original (default 3)
+//   seeds       optional seed set: the iteration budget is split evenly
+//               across seeds and the best-scoring result wins. Search
+//               quality varies a lot by seed on real rooms (plan-test-v3:
+//               donghu wheelchair sofa unreachable at seeds 7/11/3, 8/8 at
+//               seeds 1/2; more iterations at one seed was worse, because
+//               the temperature schedule stretches), so several shorter
+//               independent runs beat one long run at the same budget.
+//   iterations  THE budget: total scored annealing neighbours across all
+//               seeds (default 1500). Results are a deterministic function
+//               of (project, config, seed set, iterations, restarts).
+//   maxMs       wall-clock SAFETY cap only (default 2500), not the budget:
+//               checked before every evaluation with a reserve for the
+//               final assessment. If it ever binds, the run stops early
+//               and reports truncated:true / deterministic:false with the
+//               actual iterationsRun, instead of silently returning a
+//               machine-speed-dependent result (plan-test-v3 interface
+//               variance: same layout, 4/8 one run and 6/8 the next).
+//               Callers should size iterations to finish inside maxMs on
+//               expected hardware (see workerSearchBudget).
+//   restarts    random-restart kicks from the (repaired) original, per
+//               seed (default 3)
 //   weights     partial SCORE_WEIGHTS override
 //   trustRegion {softCap} per-item soft movement cap in metres (default 1.2)
-// Returns the chooseOptimization shape plus score diagnostics. When nothing
-// valid beats the original, improved=false and the original is preserved.
-// An invalid original made valid counts as improvement (same口径 as
-// chooseOptimization arbitration).
+// Returns the chooseOptimization shape plus score diagnostics, including
+// seeds/seedResults and iterationsRequested/iterationsRun/truncated/
+// deterministic. When nothing valid beats the original, improved=false
+// and the original is preserved. An invalid original made valid counts
+// as improvement (same口径 as chooseOptimization arbitration).
 export function searchLayout(project, config, options = {}) {
+  const seedSet = Array.isArray(options.seeds)
+    ? [...new Set(options.seeds.filter(v => Number.isFinite(v)))]
+    : [];
+  if (seedSet.length <= 1) {
+    const result = searchOnce(project, config,
+      {...options, seed: seedSet[0] ?? options.seed ?? 1});
+    return {...result, seedResults: [seedResultOf(result)]};
+  }
+  const totalIterations = options.iterations ?? 1500;
+  const totalMaxMs = options.maxMs ?? 2500;
+  // Before-assessment and deterministic repair are seed-independent;
+  // share them across seeds instead of re-paying per seed.
+  const sharedCache = {};
+  const started = Date.now();
+  const results = [];
+  seedSet.forEach((seed, index) => {
+    // Even split; remainder goes to the earliest seeds. Each seed gets
+    // the remaining wall clock as its safety cap, so the set as a whole
+    // respects maxMs even on slow hardware (later seeds then report
+    // truncated/skipped rather than overrunning).
+    const iterations = Math.floor(totalIterations / seedSet.length)
+      + (index < totalIterations % seedSet.length ? 1 : 0);
+    const remainingMs = totalMaxMs - (Date.now() - started);
+    if (remainingMs <= 0) { results.push(null); return; }
+    results.push(searchOnce(project, config,
+      {...options, seed, seeds: undefined, iterations, maxMs: remainingMs,
+        _cache: options._cache || sharedCache}));
+  });
+  const done = results.filter(Boolean);
+  const truncated = done.length < seedSet.length || done.some(r => r.truncated);
+  // Best improved result wins; ties keep the earlier seed. With no
+  // improvement every seed reports the same before metrics, so the first
+  // seed's result stands and the aggregates carry the full cost.
+  let winner = done[0];
+  for (const result of done)
+    if (result.improved && (!winner.improved || result.after.score > winner.after.score))
+      winner = result;
+  return {
+    ...winner,
+    evaluated: done.reduce((sum, r) => sum + r.evaluated, 0),
+    elapsedMs: Date.now() - started,
+    iterationsRequested: totalIterations,
+    iterationsRun: done.reduce((sum, r) => sum + r.iterationsRun, 0),
+    truncated,
+    deterministic: !truncated,
+    seeds: seedSet,
+    seedResults: seedSet.map((seed, index) => results[index]
+      ? seedResultOf(results[index])
+      : {seed, skipped: true, truncated: true}),
+  };
+}
+
+function searchOnce(project, config, options = {}) {
   const {
     seed = 1,
     iterations = 1500,
@@ -708,21 +839,44 @@ export function searchLayout(project, config, options = {}) {
   const searchConfig = {...config, step: config.step ?? 0.1};
   const poly = roomPolygon(project.room);
   let evalEmaMs = 2, evalCount = 0;
+  // Internal best scores, exposed in diagnostics/seedResults even when
+  // the hard gate rejects everything (bestValidScore stays null then,
+  // which is itself the signal that no legal layout was ever reached).
+  let bestSeenScore = -Infinity;
   const evaluate = items => {
     const t = Date.now();
     const result = scoreLayout({...project, items}, searchConfig, {weights, reference, trustRegion});
+    if (result.score > bestSeenScore) bestSeenScore = result.score;
     // Skip the first evaluation: it pays one-off room cache builds
     // (polygon grid/samples) that neighbours do not repeat.
     if (++evalCount > 1) evalEmaMs = evalEmaMs * 0.6 + (Date.now() - t) * 0.4;
     return result;
   };
+  // maxMs is a safety cap, not the budget (see searchLayout): if it binds
+  // anywhere — repair, annealing or polish — the result is flagged
+  // truncated/non-deterministic instead of silently depending on machine
+  // speed. Temperature is scheduled by step count only.
+  let truncated = false;
+  let iterationsRun = 0;
   const timeLeft = () => {
     const reserve = Math.min(400, Math.max(25, evalEmaMs * 2 + 15), maxMs * 0.3);
-    return Date.now() - started < maxMs - reserve;
+    const ok = Date.now() - started < maxMs - reserve;
+    if (!ok) truncated = true;
+    return ok;
   };
 
-  const before = evaluate(reference);
-  let evaluated = 1;
+  // Internal _cache: caller-shared before/repair results for the same
+  // project+config (multi-seed wrapper, worker stages). Values are pure
+  // functions of the input, so sharing cannot change results, only cost.
+  const cache = options._cache || null;
+  let before, evaluated = 0;
+  if (cache?.before) before = cache.before;
+  else {
+    before = evaluate(reference);
+    evaluated = 1;
+    if (cache) cache.before = before;
+  }
+  if (before.score > bestSeenScore) bestSeenScore = before.score;
   let rejected = before.valid ? 0 : 1;
   let acceptedInvalid = 0;
 
@@ -732,12 +886,22 @@ export function searchLayout(project, config, options = {}) {
   // from the original, so repair cannot smuggle in a redesign.
   let base = reference, baseResult = before, repair = null;
   if (!before.valid) {
-    repair = repairLayout(project, searchConfig,
-      {reference, deadline: started + Math.max(50, maxMs * 0.25)});
+    if (cache?.repair) {
+      repair = {...cache.repair, items: cache.repair.items.map(i => ({...i}))};
+    } else {
+      repair = repairLayout(project, searchConfig,
+        {reference, deadline: started + maxMs});
+      if (repair.deadlineHit) truncated = true;
+      if (cache && !repair.deadlineHit) cache.repair = repair;
+    }
     if (repair.steps > 0) {
       base = repair.items;
-      baseResult = evaluate(base);
-      evaluated++;
+      if (cache?.baseResult) baseResult = cache.baseResult;
+      else {
+        baseResult = evaluate(base);
+        evaluated++;
+        if (cache) cache.baseResult = baseResult;
+      }
       if (!baseResult.valid) rejected++;
     }
   }
@@ -755,21 +919,16 @@ export function searchLayout(project, config, options = {}) {
   consider(reference, before);
   if (base !== reference) consider(base, baseResult);
 
-  // When maxMs binds before the iteration cap, cool by elapsed time
-  // within each restart's time slice instead of by step count, so every
-  // restart still cools fully however expensive evaluations turn out.
-  // When the iteration cap binds, the step schedule keeps a fixed seed
-  // fully deterministic.
-  const estEvals = Math.max(50, Math.floor(
-    (maxMs - (Date.now() - started)) / Math.max(evalEmaMs, 0.2)));
-  const timeBound = estEvals < iterations;
-  const perRestart = Math.max(1, Math.floor(iterations / Math.max(1, restarts)));
-  const reserveMs = Math.min(400, Math.max(25, evalEmaMs * 2 + 15), maxMs * 0.3);
-  const sliceMs = Math.max(50,
-    (maxMs - reserveMs - (Date.now() - started)) / Math.max(1, restarts));
+  // Temperature cools by step count within each restart, never by wall
+  // clock: a fixed seed set + iteration budget reproduces exactly.
+  const restartCount = Math.max(1, restarts);
+  const perRestart = Math.max(1, Math.floor(iterations / restartCount));
+  // Remainder steps go to the earliest restarts so iterationsRun equals
+  // the requested budget exactly when the safety cap does not bind.
+  const restartRemainder = Math.max(0, iterations - perRestart * restartCount);
   outer:
-  for (let restart = 0; restart < Math.max(1, restarts); restart++) {
-    const restartStarted = Date.now();
+  for (let restart = 0; restart < restartCount; restart++) {
+    const restartSteps = perRestart + (restart < restartRemainder ? 1 : 0);
     let current = base.map(i => ({...i}));
     let currentResult = baseResult;
     // Kick: perturb a few movable pieces so restarts explore differently.
@@ -782,12 +941,9 @@ export function searchLayout(project, config, options = {}) {
       if (!currentResult.valid) rejected++;
       consider(current, currentResult);
     }
-    for (let step = 0; step < perRestart; step++) {
+    for (let step = 0; step < restartSteps; step++) {
       if (!timeLeft()) break outer;
-      if (timeBound && Date.now() - restartStarted > sliceMs) break;
-      const temperature = timeBound
-        ? Math.max(0, 1 - (Date.now() - restartStarted) / sliceMs)
-        : 1 - step / perRestart;
+      const temperature = 1 - step / restartSteps;
       // While invalid, directed repair moves give the slope random
       // neighbours lack; graded penalty does the rest.
       let candidate = null;
@@ -803,6 +959,7 @@ export function searchLayout(project, config, options = {}) {
       if (!candidate) candidate = neighbour(current, project.room, rng, temperature, poly);
       const result = evaluate(candidate);
       evaluated++;
+      iterationsRun++;
       if (!result.valid) rejected++;
       consider(candidate, result);
       // Acceptance explores on the score without the trust-region term;
@@ -895,6 +1052,24 @@ export function searchLayout(project, config, options = {}) {
     }
   }
   const elapsedMs = Date.now() - started;
+  // Added diagnostics field: why this run stands as it does, with the
+  // original layout's violations / tolerated import offsets / locked-out
+  // list / fit warnings, so improved:false from broken import geometry
+  // is distinguishable from already-optimal (plan-test-v4).
+  const beforeDiagnostics = cache?.beforeDiagnostics
+    || layoutDiagnostics(project, reference, searchConfig, reference);
+  if (cache && !cache.beforeDiagnostics) cache.beforeDiagnostics = beforeDiagnostics;
+  const reason = improvementReason({improved, beforeValid: before.valid,
+    reachable: before.metrics.reachable, total: before.metrics.total,
+    targetOk: before.metrics.target?.ok});
+  const diagnostics = {
+    reason,
+    before: beforeDiagnostics,
+    bestValidScore: best ? Math.round(best.result.score * 100) / 100 : null,
+    bestValidReachable: best ? best.result.metrics.reachable : null,
+    bestSeenScore: Number.isFinite(bestSeenScore)
+      ? Math.round(bestSeenScore * 100) / 100 : null,
+  };
   if (!improved) {
     return {
       improved: false,
@@ -906,14 +1081,20 @@ export function searchLayout(project, config, options = {}) {
       evaluated,
       elapsedMs,
       seed,
+      seeds: [seed],
+      iterationsRequested: iterations,
+      iterationsRun,
+      truncated,
+      deterministic: !truncated,
       ...(repair ? {repair: {steps: repair.steps, moved: Math.round(repair.moved * 100) / 100,
         violationsAfter: repair.violations.length}} : {}),
-      message: '搜尋未找到通過幾何檢查且評分更好的擺位，已保留原設計。',
+      diagnostics,
+      message: noImprovementMessage(reason, beforeDiagnostics),
     };
   }
 
   const afterFull = assessLayout({...project, items: best.items}, config);
-  const reason = !before.valid
+  const changeReason = !before.valid
     ? '修復不合法擺位並改善可達性/動線評分。'
     : '搜尋優化：改善可達性/動線與家具間距評分。';
   const changes = best.items.flatMap((item, n) => {
@@ -925,7 +1106,7 @@ export function searchLayout(project, config, options = {}) {
           name: item.name || CATALOG[item.type]?.name || item.type,
           distance: Math.round(distance * 100) / 100,
           rotation: item.rotation,
-          reason,
+          reason: changeReason,
         }]
       : [];
   });
@@ -947,7 +1128,13 @@ export function searchLayout(project, config, options = {}) {
     evaluated,
     elapsedMs,
     seed,
+    seeds: [seed],
+    iterationsRequested: iterations,
+    iterationsRun,
+    truncated,
+    deterministic: !truncated,
     scoreComponents: best.result.components,
+    diagnostics,
     ...(repair ? {repair: {steps: repair.steps, moved: Math.round(repair.moved * 100) / 100,
       violationsAfter: repair.violations.length}} : {}),
   };

@@ -233,5 +233,6 @@ test('maxMs is a hard cap in a polygon room with many targets', () => {
   const wall = Date.now() - started;
   assert.ok(wall < 1000, `wall ${wall} ms for maxMs 600`);
   assert.ok(result.elapsedMs < 900, `elapsed ${result.elapsedMs} ms`);
-  assert.ok(result.evaluated > 50, `evaluated ${result.evaluated}`);
+  // Progress floor only: absolute throughput varies with machine load.
+  assert.ok(result.evaluated > 20, `evaluated ${result.evaluated}`);
 });

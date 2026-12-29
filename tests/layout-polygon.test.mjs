@@ -172,8 +172,11 @@ test('worker search budget adapts to furniture count and room area, with caps', 
   const huge = workerSearchBudget({room: {width: 20, depth: 8, height: 2.7}, items: Array(24)});
   assert.ok(bigger.iterations > small.iterations);
   assert.ok(bigger.maxMs > small.maxMs);
-  assert.equal(huge.iterations, 6000);
+  // Deterministic口径: iterations are the budget (sized by evaluation
+  // cost to finish inside maxMs), maxMs is only the safety cap.
   assert.equal(huge.maxMs, 4500);
+  assert.ok(huge.iterations >= 500 && huge.iterations <= 3600);
+  assert.deepEqual(huge.seeds, [7, 11, 1, 2, 3]);
   // Polygon rooms budget by polygon area, not the bounding rectangle.
   const polyBudget = workerSearchBudget({room: lRoom(), items: Array(6)});
   assert.ok(polyBudget.maxMs < bigger.maxMs);

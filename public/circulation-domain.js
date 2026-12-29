@@ -3,10 +3,28 @@ import {layoutOpenings} from './domain.js';
 // 三檔數值必須能說出來源：只有輪椅檔有法規可引，其餘兩檔是設計慣例。
 // width 是「走道淨寬」，不是迴旋空間；迴旋另由 checkClearances 的 turning 檢查。
 export const MOBILITY_PROFILES={standard:{name:'日常步行',width:.7,basis:'經驗值'},senior:{name:'適老步行',width:.9,basis:'經驗值'},wheelchair:{name:'輪椅／行動不便',width:1.05,basis:'《設計手冊》'}};
-export function planningSignature(project){return JSON.stringify([project.id,project.activeRoomId,project.homeView,project.mobility,project.style,project.purpose,project.room,project.items.map(i=>[i.id,i.type,i.w,i.d,i.x,i.z,i.rotation,i.locked])]);}
-export function pointClearance(point,item){const a=(item.rotation||0)*Math.PI/180,dx=point[0]-item.x,dz=point[1]-item.z,x=dx*Math.cos(a)+dz*Math.sin(a),z=-dx*Math.sin(a)+dz*Math.cos(a);return Math.hypot(Math.max(Math.abs(x)-item.w/2,0),Math.max(Math.abs(z)-item.d/2,0));}
+export function planningSignature(project){return JSON.stringify([project.id,project.activeRoomId,project.homeView,project.mobility,project.style,project.purpose,project.room,project.items.map(i=>[i.id,i.type,i.subtype||null,i.shape||null,i.diameter_m||null,i.w,i.d,i.x,i.z,i.rotation,i.locked])]);}
+// --- Imported footprint shape / subtype (dataset v1.3) ---------------------
+// Items may carry shape:'circle' with diameter_m (round dining/side tables,
+// stools): their footprint is the disk, not the square bounding box the
+// import w/d describe (bbox area overstates a circle by 4/pi and made
+// correctly tucked chairs read as overlapping the table corners).
+// shape:'rounded_rectangle'/'curved_irregular' keep the conservative bbox:
+// no exact outline is imported, so shrinking them would invent geometry.
+// subtype:'tv_screen' (or type:'tv') is a thin screen, not storage: it
+// stays a route obstacle but leaves the reachability denominator and gets
+// screen-facing scoring instead of cabinet-front treatment (see
+// layout-optimization / layout-search).
+export function isCircle(item){return item?.shape==='circle';}
+export function circleRadius(item){
+ const diameter=Number(item?.diameter_m);
+ return Number.isFinite(diameter)&&diameter>0?diameter/2:Math.min(item.w,item.d)/2;
+}
+export function isTvScreen(item){return item?.subtype==='tv_screen'||item?.type==='tv';}
+export function pointClearance(point,item){if(isCircle(item))return Math.max(0,Math.hypot(point[0]-item.x,point[1]-item.z)-circleRadius(item));const a=(item.rotation||0)*Math.PI/180,dx=point[0]-item.x,dz=point[1]-item.z,x=dx*Math.cos(a)+dz*Math.sin(a),z=-dx*Math.sin(a)+dz*Math.cos(a);return Math.hypot(Math.max(Math.abs(x)-item.w/2,0),Math.max(Math.abs(z)-item.d/2,0));}
 // Exact distance between a line segment and a rotated furniture rectangle.
 export function segmentClearance(a,b,item){
+ if(isCircle(item)){const dx=b[0]-a[0],dz=b[1]-a[1],t=Math.max(0,Math.min(1,((item.x-a[0])*dx+(item.z-a[1])*dz)/(dx*dx+dz*dz||1)));return Math.max(0,Math.hypot(a[0]+dx*t-item.x,a[1]+dz*t-item.z)-circleRadius(item));}
  const angle=(item.rotation||0)*Math.PI/180,c=Math.cos(angle),s=Math.sin(angle),local=p=>[(p[0]-item.x)*c+(p[1]-item.z)*s,-(p[0]-item.x)*s+(p[1]-item.z)*c];
  const p=local(a),q=local(b),hw=item.w/2,hd=item.d/2;
  if([p,q].some(v=>Math.abs(v[0])<=hw&&Math.abs(v[1])<=hd))return 0;
@@ -34,6 +52,59 @@ function bboxGap(aMinX,aMinZ,aMaxX,aMaxZ,bMinX,bMinZ,bMaxX,bMaxZ){
  return Math.hypot(dx,dz);
 }
 
+// Vertex budget (plan-test-v4): wallFace-fitted polygons arrive dense —
+// the real 東湖客餐厅/儿子房 outlines carry 164/138 points and the old
+// 64-vertex cap rejected the import outright. The working cap is now 256
+// (those outlines are kept exact, no simplification), raw input may carry
+// up to 1024 points, and anything denser than the working cap is
+// Douglas-Peucker simplified with the smallest tolerance that fits, so a
+// dense-but-valid import is never refused for vertex count alone. The
+// simplification actually applied is reported by roomPolygonInfo and rides
+// along in layout diagnostics; search cost is controlled by the worker
+// budget model scaling with vertex count, plus the caches below.
+export const MAX_POLYGON_INPUT_VERTICES=1024;
+export const MAX_POLYGON_VERTICES=256;
+const SIMPLIFY_TOLERANCES=[.01,.02,.03,.05,.08,.12,.2];
+// Douglas-Peucker on a closed ring: anchor at vertex 0 and the vertex
+// farthest from it, simplify both chains, keep every vertex whose distance
+// to the simplified chain exceeds `tolerance`. Iterative (explicit stack)
+// so dense inputs cannot overflow the call stack.
+export function simplifyPolygon(poly,tolerance){
+ const n=poly.length;
+ if(n<4||!(tolerance>0))return poly.map(p=>[p[0],p[1]]);
+ let far=0,farDist=-1;
+ for(let i=1;i<n;i++){
+  const dist=Math.hypot(poly[i][0]-poly[0][0],poly[i][1]-poly[0][1]);
+  if(dist>farDist){farDist=dist;far=i;}
+ }
+ const keep=new Array(n).fill(false);
+ keep[0]=keep[far]=true;
+ const chain=(from,to)=>{ // indices walking forward (mod n) from->to
+  const idx=[];
+  for(let i=from;;i=(i+1)%n){idx.push(i);if(i===to)break;}
+  const stack=[[0,idx.length-1]];
+  while(stack.length){
+   const [lo,hi]=stack.pop();
+   if(hi-lo<2)continue;
+   const a=poly[idx[lo]],b=poly[idx[hi]];
+   let worst=-1,worstDist=tolerance;
+   for(let k=lo+1;k<hi;k++){
+    const dist=pointSegmentDistance(poly[idx[k]],a,b);
+    if(dist>worstDist){worstDist=dist;worst=k;}
+   }
+   if(worst>=0){keep[idx[worst]]=true;stack.push([lo,worst],[worst,hi]);}
+  }
+ };
+ chain(0,far);chain(far,0);
+ return poly.filter((_,i)=>keep[i]).map(p=>[p[0],p[1]]);
+}
+function polygonSelfIntersects(poly){
+ for(let i=0;i<poly.length;i++)for(let j=i+2;j<poly.length;j++){
+  if(i===0&&j===poly.length-1)continue;
+  if(segmentsCross(poly[i],poly[(i+1)%poly.length],poly[j],poly[(j+1)%poly.length]))return true;
+ }
+ return false;
+}
 // Validate + normalise room.polygon. Returns null when absent (rectangle
 // room); throws on malformed data so bad imports fail loudly instead of
 // silently planning in the bounding rectangle. Validation is O(n^2) in the
@@ -41,25 +112,55 @@ function bboxGap(aMinX,aMinZ,aMaxX,aMaxZ,bMinX,bMinZ,bMaxX,bMaxZ){
 // the result is cached by the polygon array identity (rooms are treated as
 // immutable during a search; a fresh import is a fresh array).
 const polygonCache=new WeakMap();
+const polygonInfoCache=new WeakMap();
 export function roomPolygon(room){
  if(!room||room.polygon==null)return null;
  const raw=room.polygon;
  if(Array.isArray(raw)&&polygonCache.has(raw))return polygonCache.get(raw);
- if(!Array.isArray(raw)||raw.length<3||raw.length>64)throw new Error('房間多邊形不正確。');
- const poly=[];
+ if(!Array.isArray(raw)||raw.length<3||raw.length>MAX_POLYGON_INPUT_VERTICES)throw new Error('房間多邊形不正確。');
+ const deduped=[];
  for(const p of raw){
   if(!Array.isArray(p)||p.length!==2||!p.every(v=>Number.isFinite(v)&&Math.abs(v)<100))throw new Error('房間多邊形不正確。');
   const point=[p[0],p[1]];
-  if(!poly.length||Math.hypot(point[0]-poly.at(-1)[0],point[1]-poly.at(-1)[1])>1e-9)poly.push(point);
+  if(!deduped.length||Math.hypot(point[0]-deduped.at(-1)[0],point[1]-deduped.at(-1)[1])>1e-9)deduped.push(point);
  }
- if(poly.length>1&&Math.hypot(poly[0][0]-poly.at(-1)[0],poly[0][1]-poly.at(-1)[1])<=1e-9)poly.pop();
- if(poly.length<3||polygonArea(poly)<=.05)throw new Error('房間多邊形不正確。');
- for(let i=0;i<poly.length;i++)for(let j=i+2;j<poly.length;j++){
-  if(i===0&&j===poly.length-1)continue;
-  if(segmentsCross(poly[i],poly[(i+1)%poly.length],poly[j],poly[(j+1)%poly.length]))throw new Error('房間多邊形不正確。');
- }
+ if(deduped.length>1&&Math.hypot(deduped[0][0]-deduped.at(-1)[0],deduped[0][1]-deduped.at(-1)[1])<=1e-9)deduped.pop();
+ if(deduped.length<3||polygonArea(deduped)<=.05)throw new Error('房間多邊形不正確。');
+ let poly=deduped,simplified=false,tolerance=null;
+ if(deduped.length>MAX_POLYGON_VERTICES){
+  // Dense import: smallest DP tolerance that fits the working cap with a
+  // simple (non-self-intersecting) ring. If every tolerance either stays
+  // over the cap or folds the ring, fall back to the exact raw outline
+  // (when it is itself simple) rather than refusing the import; the
+  // worker budget model then pays for the extra vertices.
+  let chosen=null;
+  for(const tol of SIMPLIFY_TOLERANCES){
+   const candidate=simplifyPolygon(deduped,tol);
+   if(candidate.length>MAX_POLYGON_VERTICES||candidate.length<3)continue;
+   if(polygonArea(candidate)<=.05||polygonSelfIntersects(candidate))continue;
+   chosen={candidate,tol};break;
+  }
+  if(chosen){poly=chosen.candidate;simplified=true;tolerance=chosen.tol;}
+  else if(polygonSelfIntersects(deduped))throw new Error('房間多邊形不正確。');
+ }else if(polygonSelfIntersects(deduped))throw new Error('房間多邊形不正確。');
  polygonCache.set(raw,poly);
+ polygonInfoCache.set(raw,{
+  inputVertices:raw.length,
+  vertices:poly.length,
+  simplified,
+  tolerance,
+  area:Math.round(polygonArea(poly)*10000)/10000,
+  inputArea:Math.round(polygonArea(deduped)*10000)/10000,
+ });
  return poly;
+}
+// How the working polygon relates to the imported one (vertex counts,
+// whether DP simplification ran and at what tolerance). Null for rectangle
+// rooms; throws exactly where roomPolygon throws.
+export function roomPolygonInfo(room){
+ if(!room||room.polygon==null)return null;
+ roomPolygon(room);
+ return {...polygonInfoCache.get(room.polygon)};
 }
 export function polygonArea(poly){let sum=0;for(let i=0;i<poly.length;i++){const [x,z]=poly[i],[nx,nz]=poly[(i+1)%poly.length];sum+=x*nz-nx*z;}return Math.abs(sum)/2;}
 export function polygonBounds(poly){const xs=poly.map(p=>p[0]),zs=poly.map(p=>p[1]);return {minX:Math.min(...xs),maxX:Math.max(...xs),minZ:Math.min(...zs),maxZ:Math.max(...zs)};}
@@ -141,6 +242,13 @@ export function itemCorners(item){
 // Footprint fully inside the polygon: every corner inside and no edge
 // cutting across a notch.
 export function itemInPolygon(item,poly){
+ if(isCircle(item)){
+  // A disk is inside iff its centre is inside and at least a radius from
+  // every wall; bbox corners would reject round tables near notch walls
+  // their disk never touches.
+  const centre=[item.x,item.z];
+  return pointInPolygon(centre,poly)&&polygonDistance(centre,poly)>=circleRadius(item)-1e-9;
+ }
  // Fast path: centre inside and farther from every wall than the
  // footprint circumradius means the whole footprint is inside.
  const centre=[item.x,item.z];
@@ -152,6 +260,7 @@ export function itemInPolygon(item,poly){
 }
 // Distance from a footprint to the nearest wall (0 when touching/crossing).
 export function itemPolygonDistance(item,poly){
+ if(isCircle(item))return Math.max(0,polygonDistance([item.x,item.z],poly)-circleRadius(item));
  const corners=itemCorners(item);
  // Corner distances seed the bound so far polygon edges reject quickly.
  let best=Math.min(...corners.map(p=>polygonDistance(p,poly)));
@@ -222,16 +331,20 @@ function polygonGrid(poly,bounds,margin,step){
 // Precomputed obstacle geometry (trig once, bbox for rejects).
 function prepareObstacle(item){
  const a=(item.rotation||0)*Math.PI/180,c=Math.cos(a),s=Math.sin(a);
- const bw=Math.abs(c)*item.w+Math.abs(s)*item.d,bd=Math.abs(s)*item.w+Math.abs(c)*item.d;
- return {id:item.id,item,c,s,hw:item.w/2,hd:item.d/2,
+ const circle=isCircle(item),radius=circle?circleRadius(item):0;
+ const bw=circle?radius*2:Math.abs(c)*item.w+Math.abs(s)*item.d;
+ const bd=circle?radius*2:Math.abs(s)*item.w+Math.abs(c)*item.d;
+ return {id:item.id,item,c,s,hw:item.w/2,hd:item.d/2,circle,radius,
   minX:item.x-bw/2,maxX:item.x+bw/2,minZ:item.z-bd/2,maxZ:item.z+bd/2};
 }
 function pointClearanceFast(p,o){
+ if(o.circle)return Math.max(0,Math.hypot(p[0]-o.item.x,p[1]-o.item.z)-o.radius);
  const dx=p[0]-o.item.x,dz=p[1]-o.item.z;
  const x=dx*o.c+dz*o.s,z=-dx*o.s+dz*o.c;
  return Math.hypot(Math.max(Math.abs(x)-o.hw,0),Math.max(Math.abs(z)-o.hd,0));
 }
 function segmentClearanceFast(a,b,o){
+ if(o.circle){const dx=b[0]-a[0],dz=b[1]-a[1],t=Math.max(0,Math.min(1,((o.item.x-a[0])*dx+(o.item.z-a[1])*dz)/(dx*dx+dz*dz||1)));return Math.max(0,Math.hypot(a[0]+dx*t-o.item.x,a[1]+dz*t-o.item.z)-o.radius);}
  const local=p=>{const dx=p[0]-o.item.x,dz=p[1]-o.item.z;return [dx*o.c+dz*o.s,-dx*o.s+dz*o.c];};
  const p=local(a),q=local(b),hw=o.hw,hd=o.hd;
  if([p,q].some(v=>Math.abs(v[0])<=hw&&Math.abs(v[1])<=hd))return 0;
