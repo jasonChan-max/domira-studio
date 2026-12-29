@@ -1,0 +1,140 @@
+/* Care motion layer — softens the workbench without touching layout,
+   type size, contrast or touch targets. Transform/opacity only, so
+   large-text and high-contrast modes are unaffected, and nothing here
+   blocks input: every animation is fire-and-forget decoration. */
+
+@keyframes care-rise {
+  from { opacity: 0; transform: translateY(14px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes care-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes care-pop {
+  0% { transform: scale(1); }
+  40% { transform: scale(1.025); }
+  100% { transform: scale(1); }
+}
+@keyframes care-progress-line {
+  from { transform: scaleX(0); }
+  to { transform: scaleX(1); }
+}
+@keyframes care-hero-drift {
+  from { transform: scale(1.04) translateY(4px); }
+  to { transform: scale(1) translateY(0); }
+}
+
+/* Page entrance: gentle staggered rise, done within a second. */
+.care-intro .care-hero-copy { animation: care-rise .55s ease both; }
+.care-intro .care-hero-image { animation: care-fade .7s ease both; overflow: hidden; }
+.care-intro .care-hero-image img { animation: care-hero-drift 1.1s ease both; }
+.care-quick-actions { animation: care-rise .55s .08s ease both; }
+.care-workspace { animation: care-rise .55s .16s ease both; }
+.whole-dashboard { animation: care-rise .55s .22s ease both; }
+.model-library, .review-section, .data-section { animation: care-rise .55s .28s ease both; }
+
+/* Buttons and links: lift on hover, settle on press. */
+.care-workbench :is(button, .secondary, .primary, .import-label, .care-top-links a) {
+  transition: transform .18s ease, box-shadow .18s ease, background-color .18s ease, border-color .18s ease;
+}
+.care-workbench :is(button, .secondary, .primary, .import-label):hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow: 0 8px 22px var(--domira-color-ink-alpha-13);
+}
+.care-workbench :is(button, .secondary, .primary, .import-label):active:not(:disabled) {
+  transform: translateY(0) scale(.985);
+  box-shadow: none;
+}
+.care-workbench button:disabled { transition: opacity .25s ease; }
+.care-top-links a { position: relative; }
+.care-top-links a::after {
+  content: ""; position: absolute; left: 0; right: 0; bottom: -3px; height: 2px;
+  background: currentColor; transform: scaleX(0); transform-origin: left;
+  transition: transform .25s ease;
+}
+.care-top-links a:hover::after, .care-top-links a[aria-current="page"]::after { transform: scaleX(1); }
+
+/* Step rail: active step slides its underline in. */
+.care-steps button { position: relative; transition: color .2s ease, background-color .2s ease; }
+.care-steps button::after {
+  content: ""; position: absolute; left: 12%; right: 12%; bottom: 4px; height: 3px;
+  border-radius: var(--domira-radius-control); background: currentColor; opacity: 0; transform: scaleX(.4);
+  transition: opacity .25s ease, transform .25s ease;
+}
+.care-steps button[aria-current="step"]::after,
+.care-steps button.active::after { opacity: 1; transform: scaleX(1); }
+
+/* Needs dialog: soft open, step content cross-fades on each render,
+   progress line grows to the current step. */
+.needs-dialog[open] { animation: care-rise .32s ease both; }
+.needs-dialog::backdrop { animation: care-fade .25s ease both; }
+#needs-content > * { animation: care-rise .34s ease both; }
+#needs-content > *:nth-child(2) { animation-delay: .05s; }
+#needs-content > *:nth-child(3) { animation-delay: .1s; }
+#needs-content > *:nth-child(4) { animation-delay: .15s; }
+.needs-progress span { position: relative; padding-bottom: 6px; transition: color .25s ease; }
+.needs-progress span::after {
+  content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 3px;
+  border-radius: var(--domira-radius-control); background: currentColor; transform: scaleX(0); transform-origin: left;
+}
+.needs-progress span.active::after { animation: care-progress-line .45s ease both; }
+
+/* Choice cards: hover lift, selected pop with a clear ring. */
+.direct-options label, .preference-options label { transition: transform .18s ease; }
+.direct-options label:hover, .preference-options label:hover { transform: translateY(-1px); }
+.direct-options label:has(input:checked), .preference-options label:has(input:checked) {
+  animation: care-pop .28s ease;
+}
+.preference-options span { transition: background-color .2s ease, box-shadow .2s ease, border-color .2s ease; }
+
+/* Product cards: lift on hover, gentle pop when selected. */
+.needs-product {
+  transition: transform .2s ease, box-shadow .2s ease, border-color .2s ease;
+}
+.needs-product:hover {
+  transform: translateY(-3px);
+  box-shadow: 0 14px 34px var(--domira-color-ink-alpha-13);
+}
+.needs-product.selected { animation: care-pop .3s ease; }
+.needs-product .product-art img { transition: transform .35s ease; }
+.needs-product:hover .product-art img { transform: scale(1.045); }
+.needs-tabs button { transition: transform .18s ease, background-color .2s ease, color .2s ease; }
+.needs-tabs button:hover { transform: translateY(-1px); }
+
+/* Whole-home room rows and review cards. */
+#whole-review button { transition: transform .18s ease, box-shadow .18s ease, border-color .18s ease; }
+#whole-review button:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 10px 26px var(--domira-color-ink-alpha-13);
+}
+.care-review, .brief-summary { animation: care-fade .35s ease both; }
+
+/* Inspector groups open smoothly (content fades in). */
+.care-inspector-group[open] .care-inspector-fields { animation: care-rise .3s ease both; }
+.care-inspector-group summary { cursor: pointer; transition: color .2s ease; }
+
+/* Toast and chat launch. */
+#toast { transition: opacity .3s ease, transform .3s ease; }
+.chat-launch { transition: transform .2s ease, box-shadow .2s ease; }
+.chat-launch:hover { transform: translateY(-2px); box-shadow: 0 14px 38px var(--domira-color-ink-alpha-20); }
+#care-chat:not([hidden]) { animation: care-rise .28s ease both; }
+
+/* Focus stays obvious for keyboard and switch users. */
+.care-workbench :focus-visible {
+  outline: 3px solid var(--domira-color-border);
+  outline-offset: 2px;
+}
+
+/* Respect reduced motion: no entrance, no lift, no pop. */
+@media (prefers-reduced-motion: reduce) {
+  .care-workbench *, .care-workbench *::before, .care-workbench *::after,
+  .needs-dialog, .needs-dialog::backdrop, #needs-content > * {
+    animation: none !important;
+    transition: none !important;
+  }
+  .care-workbench :is(button, .secondary, .primary, .import-label):hover,
+  .needs-product:hover, #whole-review button:hover, .chat-launch:hover {
+    transform: none;
+  }
+}
