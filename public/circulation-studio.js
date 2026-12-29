@@ -20,7 +20,7 @@ export function createCirculationStudio({getState,scene,save,ensureRoomEdit,stop
 
  const optimizationSignature=()=>JSON.stringify([planningSignature(getState()),getState().style,getState().purpose,settings()]);
  $('#route-optimize').onclick=async()=>{
-  ensureRoomEdit();stopAR();stop();clearProposal();const serial=++requestSerial,signature=optimizationSignature(),state=getState(),config=settings(),output=$('#optimization-result');busy=true;$('#route-optimize').disabled=true;output.hidden=false;output.textContent='Layout Agent 正在比較擺位；原設計暫時保留…';
+  ensureRoomEdit();stopAR();stop();clearProposal();const serial=++requestSerial,signature=optimizationSignature(),state=getState(),config=settings(),output=$('#optimization-result');busy=true;const optimizeButton=$('#route-optimize');optimizeButton.disabled=true;optimizeButton.textContent='正在比較候選擺位與動線…';output.hidden=false;output.textContent='Layout Agent 正在比較擺位；原設計暫時保留…';
   try{
    const payload={room:structuredClone(state.room),items:state.items.map(({id,type,name,w,d,h,x,z,rotation,locked})=>({id,type,name,w,d,h,x,z,rotation,locked:!!locked})),style:state.style,purpose:state.purpose,config};
    const data=await optimize(payload);
@@ -33,8 +33,8 @@ export function createCirculationStudio({getState,scene,save,ensureRoomEdit,stop
    const metric=m=>m.target.ok?m.target.length.toFixed(2)+' m · '+m.target.turns+' 次轉向':'未能通行';
    output.innerHTML='<strong>已找到通過驗算的擺位</strong><dl><div><dt>目前</dt><dd>'+metric(checked.before)+'</dd></div><div><dt>建議</dt><dd>'+metric(checked.after)+'</dd></div><div><dt>可達家具</dt><dd>'+checked.before.reachable+' → '+checked.after.reachable+' / '+checked.after.total+'</dd></div></dl><ul>'+proposal.changes.map(c=>'<li><strong>'+esc(c.name)+'</strong> · 移動 '+c.distance.toFixed(2)+' m<br>'+esc(c.reason)+'</li>').join('')+'</ul><button class="primary" id="optimization-apply">套用擺位並播放動線</button><p class="care-footnote">尺寸與價格保留，可用「復原」返回。門扇與實物使用空間仍需現場核對。</p>';
    $('#optimization-apply').onclick=()=>{if(!proposal||proposal.signature!==optimizationSignature())return invalidate();const ready=proposal;applyOptimization(ready);start();output.hidden=false;output.textContent='已套用 Layout Agent 擺位 · '+metric(ready.after)+' · 可使用復原返回。';};
-  }catch(error){if(serial===requestSerial){output.hidden=false;output.textContent=error.message||'優化未完成，原設計已保留。';}}
-  finally{busy=false;$('#route-optimize').disabled=!$('#route-target').value;}
+  }catch(error){if(serial===requestSerial){output.hidden=false;output.textContent=/[\u4e00-\u9fff]/.test(error.message||'')?error.message:'優化未完成，原設計已保留，請稍後再試。';}}
+  finally{busy=false;const b=$('#route-optimize');b.disabled=!$('#route-target').value;b.textContent='Layout Agent 優化擺位 ↗';}
  };
  $('#route-start').onclick=start;$('#route-replay').onclick=replay;$('#route-pause').onclick=()=>{paused=!paused;$('#route-pause').textContent=paused?'繼續':'暫停';if(paused)cancelAnimationFrame(frame);else {last=performance.now();frame=requestAnimationFrame(tick);}};$('#route-finish').onclick=()=>{cancelAnimationFrame(frame);drawSearch(result.visited.length);drawRoute(1,result.ok?result.path.at(-1):null);explain();};
  function clearProposal(){requestSerial++;proposal=null;$('#optimization-result').hidden=true;}

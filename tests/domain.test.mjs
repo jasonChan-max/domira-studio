@@ -39,3 +39,11 @@ test('kitchen layout forms a work triangle and reports what is missing',()=>{con
 test('living and dining get a storage cabinet while tiny rooms skip it',()=>{const big={width:4.8,depth:5,height:2.7};for(const purpose of ['living','dining'])assert.ok(generateLayout(big,'warm',0,{purpose}).items.some(i=>i.type==='cabinet'),purpose+' 應有收納櫃');const tiny={width:1.2,depth:1.5,height:2.6,source:'floorplan-room'};assert.ok(!generateLayout(tiny,'warm',0,{}).items.some(i=>i.type==='cabinet'));assert.ok(storageSummary(generateLayout(big,'warm',0,{purpose:'living'}).items,big).pieces.length>=1);});
 // clearanceMetrics 是夜間動線「這間房走得過去嗎」的來源，必須與 checkClearances 用同一套網格。
 test('clearance metrics report the widest free run',()=>{const room={width:4,depth:5,height:2.7},items=[{id:'a',type:'sofa',w:2.3,d:.94,h:.78,x:0,z:-2,rotation:0}];const m=clearanceMetrics(items,room);assert.ok(m.run>2,'走廊式空帶應大於 2 m');assert.ok(m.square>0);assert.ok(m.run<=room.depth+.01);});
+
+test('senior walkway reports free-band thickness, never the full room width',()=>{
+ const room={width:6,depth:4,height:2.7};
+ const items=generateLayout(room,'warm',0,{purpose:'living'}).items;
+ const c=checkClearances(items,room,{mobility:'senior'}).find(x=>x.id==='seniorWalkway');
+ assert.ok(c);assert.ok(c.actual<=room.depth,`淨寬 ${c.actual} 不應超過房間短邊`);
+ assert.ok(c.actual<6,'不得把整間房寬報成通道淨寬');
+});

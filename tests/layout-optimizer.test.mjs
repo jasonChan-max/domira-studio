@@ -22,3 +22,27 @@ test('no verified improvement from AI or search keeps the original layout',async
 test('API exposes optimization through current Worker and rejects bad input before calling AI',async()=>{const response=await worker.fetch(new Request('https://domira.test/api/layout/optimize',{method:'POST',body:JSON.stringify({...project,items:[]})}),{});assert.equal(response.status,400);assert.match((await response.json()).error,/1–24/);});
 test('entrance boundary connector rejects a thin obstruction even when the interior grid is clear',()=>{const p=structuredClone(project);p.items=[p.items[0],item('thin','cabinet',0,2.975,1.2,.05)];p.room.planRoom={openings:[{kind:'door',edge:'bottom',offset:.4,width:.2}]};const r=planCirculation(p,{...p.config,door:p.room.planRoom.openings[0]});assert.equal(r.ok,false);assert.match(r.reason,/連接段/);});
 test('shortcut path still reports rugs crossed between its endpoints',()=>{const p=structuredClone(project);p.items=[p.items[0],item('rug','rug',0,.7,1.5,1)];const r=planCirculation(p,p.config);assert.equal(r.ok,true);assert.equal(r.path.length,2);assert.deepEqual(r.rugs,['rug']);});
+
+test('slow AI times out and local search fallback returns promptly',async t=>{
+ t.mock.method(globalThis,'fetch',()=>new Promise(resolve=>setTimeout(()=>resolve(Response.json({choices:[{message:{content:JSON.stringify({candidates:[proposal]})}}]})),5000)));
+ const started=Date.now();
+ const result=await optimizeLayout(project,{DEEPSEEK_API_KEY:'test'},{aiTimeoutMs:60});
+ assert.ok(Date.now()-started<3000,'逾時後應立刻以本地搜尋兜底，不等慢 AI');
+ assert.equal(result.engine,'local-search');
+ assert.equal(result.improved,true);
+});
+test('AI-generated layout description reports circulation verification honestly',async()=>{
+ const {validateAILayout}=await import('../worker/layout.js');
+ const layout=validateAILayout({description:'測試方案。',items:[
+  {type:'sofa',modelStyle:'cloud',x:0,z:-1.4,rotation:0,color:'#bcb5a4'},
+  {type:'chair',modelStyle:'arc',x:2.2,z:.4,rotation:270,color:'#bcb5a4'},
+  {type:'table',modelStyle:'oval',x:0,z:-.2,rotation:0,color:'#bcb5a4'},
+ ]},{width:6,depth:4,height:2.7},{purpose:'living',mobility:'senior'});
+ assert.ok(layout.circulation,'生成結果應附動線驗算');
+ assert.match(layout.description,/動線驗算（適老步行 0\.9 m）：可達家具 \d+\/\d+/);
+});
+test('homepage hero copy is not duplicated',async()=>{
+ const {readFile}=await import('node:fs/promises');
+ const html=await readFile(new URL('../public/index.html',import.meta.url),'utf8');
+ assert.ok(!html.includes('適合你嗎？適合你嗎？'));
+});
