@@ -1,0 +1,153 @@
+// 平面圖識別合理性校驗（2026-12-30 實測後新增）。
+// 實測問題：矩形平鋪外接框使單房面積系統性高估（廚房 +184%、衛浴 +107~119%）、
+// polygon 全為矩形不跟斜牆、窗 0/6 全漏、面積段 85.6s。
+// 這裡只做「報警 + 能確定的自動修正」，不臆造幾何：超先驗只降信心並提示拖框校正，
+// 印刷面積反校在 home-domain 的面積校正段處理，重疊包入鄰房的矩形才自動收縮。
+
+// 用途面積先驗（m²）：[合理下限, 報警上限, 典型值]。
+// 上限取「大戶型也少見超過」的寬鬆值，只用來抓矩形平鋪式的高估，不當設計標準。
+export const AREA_PRIORS={
+ bathroom:[1.2,4.5,2.8],
+ kitchen:[2.5,12,6],
+ bedroom:[4,20,11],
+ living:[8,55,24],
+ dining:[4,28,12],
+ work:[3,18,9],
+ hall:[0.8,10,3.5],
+ balcony:[1,14,4],
+ other:[0.5,70,10],
+};
+// 這些用途通常應有窗；識別不到窗多半是漏檢（實測窗 0/6），提示人工補窗而非斷定無窗。
+export const WINDOW_EXPECTED_KINDS=['bedroom','living','work','kitchen','dining'];
+
+const round2=n=>Math.round(n*100)/100;
+
+export function polygonAreaAbs(points){
+ if(!Array.isArray(points)||points.length<3)return 0;
+ let sum=0;
+ for(let i=0;i<points.length;i++){
+  const [x1,y1]=points[i],[x2,y2]=points[(i+1)%points.length];
+  sum+=x1*y2-x2*y1;
+ }
+ return Math.abs(sum)/2;
+}
+
+// polygon 是否只是矩形（4 點且每邊水平/垂直，或面積≈外接框面積）。
+// 模型常把斜牆房也回矩形 polygon——這種輪廓不可信，要降信心提示描邊/拖框。
+export function polygonIsRectangle(points){
+ if(!Array.isArray(points)||points.length<3)return false;
+ const xs=points.map(p=>p[0]),ys=points.map(p=>p[1]);
+ const bw=Math.max(...xs)-Math.min(...xs),bh=Math.max(...ys)-Math.min(...ys);
+ if(!(bw>0&&bh>0))return false;
+ return polygonAreaAbs(points)>=bw*bh*.985;
+}
+
+// polygon 座標系與 rect 不一致時（實測：polygon 在原圖 0..1000、rect 已歸一化），
+// 把 polygon 的外接框仿射對齊到 rect，形狀不變、位置正確。
+export function alignPolygonToRect(room){
+ const poly=room?.polygon,rect=room?.rect;
+ if(!Array.isArray(poly)||poly.length<3||!rect)return false;
+ const xs=poly.map(p=>p[0]),ys=poly.map(p=>p[1]);
+ const x0=Math.min(...xs),x1=Math.max(...xs),y0=Math.min(...ys),y1=Math.max(...ys);
+ if(!(x1>x0&&y1>y0))return false;
+ const tol=Math.max(rect.w,rect.h)*.04;
+ if(Math.abs(x0-rect.x)<=tol&&Math.abs(y0-rect.y)<=tol&&Math.abs(x1-(rect.x+rect.w))<=tol&&Math.abs(y1-(rect.y+rect.h))<=tol)return false;
+ room.polygon=poly.map(([x,y])=>[
+  Math.round((rect.x+(x-x0)/(x1-x0)*rect.w)*10)/10,
+  Math.round((rect.y+(y-y0)/(y1-y0)*rect.h)*10)/10,
+ ]);
+ return true;
+}
+
+// 矩形明顯包入鄰房（重疊面積 > 較小房 4%）時，沿重疊較小的軸把「信心較低／
+// 面積較大」那間的侵入邊收回。平鋪式識別本應邊貼邊，重疊即高估證據；
+// 收縮上限為該邊長 35%，保底邊長 15（歸一化單位），收不完的留給報警。
+export function shrinkOverlappingRects(rooms){
+ const shrunk=[];
+ const rank={high:3,medium:2,low:1};
+ for(let iter=0;iter<3;iter++){
+  let changed=false;
+  for(let i=0;i<rooms.length;i++)for(let j=i+1;j<rooms.length;j++){
+   const a=rooms[i],b=rooms[j];
+   const ox=Math.min(a.rect.x+a.rect.w,b.rect.x+b.rect.w)-Math.max(a.rect.x,b.rect.x);
+   const oy=Math.min(a.rect.y+a.rect.h,b.rect.y+b.rect.h)-Math.max(a.rect.y,b.rect.y);
+   if(ox<=0||oy<=0)continue;
+   const overlap=ox*oy,smaller=Math.min(a.rect.w*a.rect.h,b.rect.w*b.rect.h);
+   if(overlap<smaller*.015)continue;
+   // 選要收縮的一間：信心低者優先，同信心收面積大者（平鋪高估通常在大房）。
+   const victim=(rank[a.confidence]||1)<(rank[b.confidence]||1)?a
+    :(rank[b.confidence]||1)<(rank[a.confidence]||1)?b
+    :(a.rect.w*a.rect.h>=b.rect.w*b.rect.h?a:b);
+   const other=victim===a?b:a;
+   if(ox<=oy){
+    const fromLeft=victim.rect.x+victim.rect.w/2<other.rect.x+other.rect.w/2;
+    const cut=Math.min(ox,victim.rect.w*.35);
+    if(victim.rect.w-cut<15)continue;
+    if(fromLeft)victim.rect.w-=cut;else{victim.rect.x+=cut;victim.rect.w-=cut;}
+   }else{
+    const fromTop=victim.rect.y+victim.rect.h/2<other.rect.y+other.rect.h/2;
+    const cut=Math.min(oy,victim.rect.h*.35);
+    if(victim.rect.h-cut<15)continue;
+    if(fromTop)victim.rect.h-=cut;else{victim.rect.y+=cut;victim.rect.h-=cut;}
+   }
+   changed=true;
+   if(!shrunk.includes(victim.name))shrunk.push(victim.name);
+  }
+  if(!changed)break;
+ }
+ return shrunk;
+}
+
+// 對已換算成米的房間（draft rooms：width/depth/openings/polygon 為相對座標）做審計。
+// 回傳每間的 flags 與全域 warnings；不改幾何。
+export function auditDraftRooms(rooms){
+ const warnings=[];
+ for(const room of rooms){
+  const flags=[];
+  const rectArea=room.width*room.depth;
+  const polyArea=Array.isArray(room.polygon)&&room.polygon.length>=3?polygonAreaAbs(room.polygon):0;
+  const area=polyArea>0?polyArea:rectArea;
+  const prior=AREA_PRIORS[room.kind]||AREA_PRIORS.other;
+  const printed=Number.isFinite(room.area_sqm)&&room.area_sqm>0?room.area_sqm:null;
+  if(area>prior[1]&&!(printed&&printed>prior[1])){
+   flags.push({code:'area-over-prior',text:'面積估算 '+round2(area)+' m² 超出'+(room.kind==='bathroom'?'浴室':room.kind==='kitchen'?'廚房':'此用途')+'常見上限 '+prior[1]+' m²，矩形可能包入鄰房或走道，請拖框校正'});
+  }
+  if(printed&&Math.abs(rectArea-printed)/printed>.35){
+   flags.push({code:'area-vs-printed',text:'矩形面積 '+round2(rectArea)+' m² 與圖上標註 '+printed+' m² 差超過 35%，請核對尺寸'});
+  }
+  const hasWindow=(room.openings||[]).some(o=>o.kind==='window');
+  if(!hasWindow&&WINDOW_EXPECTED_KINDS.includes(room.kind)){
+   flags.push({code:'no-window',text:'未識別到窗（窗符號常被漏檢），請對照原圖補窗或確認本房無窗'});
+  }
+  if(Array.isArray(room.polygon)&&room.polygon.length>=3&&polygonIsRectangle(room.polygon)&&rectArea>0&&polyArea>=rectArea*.985){
+   flags.push({code:'rect-polygon',text:'輪廓為矩形近似，斜牆／不規則邊未跟隨，請對照原圖核對'});
+  }
+  room.sanity=flags;
+  if(flags.some(f=>f.code==='area-over-prior'||f.code==='area-vs-printed')&&room.confidence==='high')room.confidence='medium';
+ }
+ const over=rooms.filter(r=>r.sanity?.some(f=>f.code==='area-over-prior')).map(r=>r.name);
+ if(over.length)warnings.push('以下房間面積估算超出用途常見上限，矩形可能包入鄰房，請在復核頁逐間拖框校正：'+over.join('、')+'。');
+ const noWin=rooms.filter(r=>r.sanity?.some(f=>f.code==='no-window')).map(r=>r.name);
+ if(noWin.length)warnings.push('以下房間未識別到窗，窗符號（雙線／三線／落地玻璃）常被漏檢，請對照原圖補窗：'+noWin.join('、')+'。');
+ return warnings;
+}
+
+// 面積段逾時降級：用位置段矩形比例 × 全屋尺度估算，封頂先驗上限，明確標估算。
+// rooms 為位置段房間（rect 歸一化 0..1000 + frame），scale 為 {width,depth} 米（可缺）。
+export function estimateRoomAreas(rooms,scale,frame){
+ // rect 已歸一化（長邊=1000），frame 是歸一化前的外框；先換回歸一化外框尺寸。
+ const span=Math.max(frame?.w||1000,frame?.h||1000)||1000;
+ const fw=(frame?.w>0?frame.w:1000)/span*1000,fh=(frame?.h>0?frame.h:1000)/span*1000;
+ const totalW=Number.isFinite(scale?.width)&&scale.width>0?scale.width:null;
+ const totalD=Number.isFinite(scale?.depth)&&scale.depth>0?scale.depth:null;
+ return rooms.map((room,i)=>{
+  const prior=AREA_PRIORS[room.kind]||AREA_PRIORS.other;
+  let area=null;
+  if(totalW&&totalD&&room.rect){
+   // rect 已歸一化到 frame 比例：寬佔 frame.w 的比例 × 全屋寬，深度同理。
+   area=(room.rect.w/fw*totalW)*(room.rect.h/fh*totalD);
+  }
+  if(!(area>0))area=prior[2];
+  return {i,area_sqm:round2(Math.min(area,prior[1])),name:String(room.name||''),estimated:true};
+ });
+}
