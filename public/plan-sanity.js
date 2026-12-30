@@ -8,19 +8,31 @@
 // 上限取「大戶型也少見超過」的寬鬆值，只用來抓矩形平鋪式的高估，不當設計標準。
 export const AREA_PRIORS={
  bathroom:[1.2,4.5,2.8],
- kitchen:[2.5,12,6],
+ kitchen:[2,8,4], // 香港小廚房真值約 3.5㎡（2026-12-30 批量實測），封頂 6 系統性高估約 +70%，下調至典型 4／上限 8
  bedroom:[4,20,11],
- living:[8,55,24],
+ living:[8,55,20],
  dining:[4,28,12],
  work:[3,18,9],
  hall:[0.8,10,3.5],
  balcony:[1,14,4],
- other:[0.5,70,10],
+ other:[0.5,40,6],
 };
 // 這些用途通常應有窗；識別不到窗多半是漏檢（實測窗 0/6），提示人工補窗而非斷定無窗。
-export const WINDOW_EXPECTED_KINDS=['bedroom','living','work','kitchen','dining'];
+export const WINDOW_EXPECTED_KINDS=['bedroom','living','work','kitchen','dining','balcony'];
 
 const round2=n=>Math.round(n*100)/100;
+
+// 主體單位 vs 鄰戶／公共／設備空間（2026-12-30 批量實測：16 張香港局部圖
+// 6 張多出電錶房／水錶櫃／電信機房／鄰戶房間共 11 間）。other 類在復核頁
+// 預設不勾選，使用者可勾回；模型回的 scope 優先，這裡按名稱兜底分類。
+const OTHER_SCOPE_PATTERN=/電錶|电表|水錶|水表|電信|电信|機房|机房|公共|鄰|邻|電梯廳|电梯厅|後樓梯|后楼梯|消防|管道井|meter\s*room|telecom|w\.m\.c/i;
+export function classifyRoomScope(name,kind,scope){
+ if(scope==='other'||scope==='unit')return scope;
+ const text=String(name||'');
+ if(OTHER_SCOPE_PATTERN.test(text))return 'other';
+ if(kind==='other'&&/^(黃色|黄色|hall|公共|走道|空間|空间)/i.test(text.trim()))return 'other';
+ return 'unit';
+}
 
 export function polygonAreaAbs(points){
  if(!Array.isArray(points)||points.length<3)return 0;
@@ -134,18 +146,26 @@ export function auditDraftRooms(rooms){
 
 // 面積段逾時降級：用位置段矩形比例 × 全屋尺度估算，封頂先驗上限，明確標估算。
 // rooms 為位置段房間（rect 歸一化 0..1000 + frame），scale 為 {width,depth} 米（可缺）。
-export function estimateRoomAreas(rooms,scale,frame){
+export function estimateRoomAreas(rooms,scale,frame,totalArea=null){
  // rect 已歸一化（長邊=1000），frame 是歸一化前的外框；先換回歸一化外框尺寸。
  const span=Math.max(frame?.w||1000,frame?.h||1000)||1000;
  const fw=(frame?.w>0?frame.w:1000)/span*1000,fh=(frame?.h>0?frame.h:1000)/span*1000;
  const totalW=Number.isFinite(scale?.width)&&scale.width>0?scale.width:null;
  const totalD=Number.isFinite(scale?.depth)&&scale.depth>0?scale.depth:null;
+ const unitRooms=rooms.filter(r=>r.scope!=='other');
+ const rectShare=room=>room.rect?(room.rect.w*room.rect.h)/(fw*fh):0;
+ const shareSum=unitRooms.reduce((sum,r)=>sum+rectShare(r),0);
  return rooms.map((room,i)=>{
   const prior=AREA_PRIORS[room.kind]||AREA_PRIORS.other;
   let area=null;
   if(totalW&&totalD&&room.rect){
    // rect 已歸一化到 frame 比例：寬佔 frame.w 的比例 × 全屋寬，深度同理。
    area=(room.rect.w/fw*totalW)*(room.rect.h/fh*totalD);
+  }else if(totalArea>0&&shareSum>0&&room.scope!=='other'){
+   // 有印刷淨面積（OCR／面積段讀值）時按矩形比例分配，比先驗典型值可信；
+   // 封頂放寬到先驗上限 1.3 倍，避免大客廳被壓扁。
+   area=totalArea*rectShare(room)/shareSum;
+   return {i,area_sqm:round2(Math.min(area,prior[1]*1.3)),name:String(room.name||''),estimated:true,anchored:true};
   }
   if(!(area>0))area=prior[2];
   return {i,area_sqm:round2(Math.min(area,prior[1])),name:String(room.name||''),estimated:true};

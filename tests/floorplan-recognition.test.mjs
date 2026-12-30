@@ -4,11 +4,13 @@ import {readPlanDimensions,validatePlanAnalysis} from '../public/home-domain.js'
 import {snapRoomsToWalls} from '../public/wall-detect.js';
 import {wallClass} from '../public/wall-onnx.js';
 
-test('a single legible dimension axis can be recovered without guessing the other axis',()=>{
+test('a single-side dimension chain is a local chain until the opposite side corroborates it',()=>{
  const dimensions={unit:'mm',top:[3000,2000],left:[4000,'2000']};
  const plan=validatePlanAnalysis({rooms:[{rect:{x:20,y:20,w:900,h:700}}],dimensions});
- assert.deepEqual(plan.scale,{width:5,depth:null,basis:'dimensioned'});
+ assert.deepEqual(plan.scale,{width:null,depth:null,basis:'unknown'},'單側鏈不得冒充總尺寸');
  assert.equal(plan.dimensions.left,null);
+ const corroborated=validatePlanAnalysis({rooms:[{rect:{x:20,y:20,w:900,h:700}}],dimensions:{unit:'mm',top:[3000,2000],bottom:[5000],left:[4000],right:[4000]}});
+ assert.deepEqual(corroborated.scale,{width:5,depth:4,basis:'dimensioned'},'對邊齊全且吻合才認定外框尺寸');
 });
 
 test('conflicting opposite dimension lines block the reported total for that axis',()=>{
@@ -16,7 +18,7 @@ test('conflicting opposite dimension lines block the reported total for that axi
  const result=readPlanDimensions(dimensions);
  assert.deepEqual(result.conflicts,['width']);
  assert.equal(result.width,null);
- assert.equal(result.depth,5.2);
+ assert.equal(result.depth,null,'單側 right 鏈無對邊佐證，不進 scale');
  const plan=validatePlanAnalysis({rooms:[{rect:{x:20,y:20,w:900,h:700}}],dimensions,scale:{basis:'dimensioned',width:5.9}});
  assert.equal(plan.scale.width,null);
 });

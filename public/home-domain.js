@@ -2,7 +2,7 @@ import {CATALOG,itemBounds,clampItem,clearanceMetrics} from './domain.js';
 import {stairLayout} from './plan-stairs.js';
 import {windowPanels} from './bay-window.js';
 import {cutWallBlock} from './wall-openings.js';
-import {alignPolygonToRect,shrinkOverlappingRects,auditDraftRooms} from './plan-sanity.js';
+import {alignPolygonToRect,shrinkOverlappingRects,auditDraftRooms,classifyRoomScope} from './plan-sanity.js';
 export const HOME_KINDS={living:'客廳',bedroom:'睡房',dining:'飯廳',work:'書房',kitchen:'廚房',bathroom:'浴室',hall:'走廊',balcony:'露台',other:'其他空間'};
 export const HOME_COLORS={living:'#b7bca3',bedroom:'#a7b7bb',dining:'#c4b494',work:'#a9bba5',kitchen:'#c5baa6',bathroom:'#9dbab8',hall:'#b9b4a7',balcony:'#a4b99a',other:'#b3a8bb'};
 const finiteHome=n=>Number.isFinite(n),roundHome=n=>Math.round(n*1000)/1000;
@@ -25,15 +25,31 @@ export function readPlanDimensions(raw) {
    conflicts.push(name);
    return null;
   }
-  return first??second;
+  // 佐證規則（2026-12-30 批量實測）：單側尺寸鏈常是局部鏈（房間段求和冒充
+  // 總尺寸，實測寬 3.10m／深 10.55m 等），只有對邊兩條鏈齊全且吻合，
+  // 才認定是完整外框尺寸；單側鏈只保留讀值供人工核對，不進 scale。
+  return first&&second?Math.round((first+second)/2*1000)/1000:null;
  };
  const width=axis('width','top','bottom'),depth=axis('depth','left','right');
  return {dimensions:{unit:'mm',...dimensions},width,depth,conflicts};
 }
 export function validatePlanAnalysis(raw){if(!raw||!Array.isArray(raw.rooms)||raw.rooms.length<1||raw.rooms.length>20)throw new Error('圖紙需辨識出 1–20 個空間；請裁切為單層平面圖。');
  const rawMax=Math.max(0,...raw.rooms.flatMap(r=>r&&r.rect?[Number(r.rect.x)+Number(r.rect.w),Number(r.rect.y)+Number(r.rect.h)]:[0]).filter(Number.isFinite));
- if(rawMax>1500){const k=1000/rawMax;raw={...raw,rooms:raw.rooms.map(r=>r&&r.rect?{...r,rect:{x:r.rect.x*k,y:r.rect.y*k,w:r.rect.w*k,h:r.rect.h*k},polygon:Array.isArray(r.polygon)?r.polygon.map(p=>[p[0]*k,p[1]*k]):r.polygon}:r)};}const ids=new Set();const rooms=raw.rooms.map((r,index)=>{const b=r.rect;if(!b||!['x','y','w','h'].every(k=>finiteHome(b[k]))||b.x<-.5||b.y<-.5||b.w<15||b.h<15||b.x+b.w>1002||b.y+b.h>1002)throw new Error('AI 房間位置格式不完整，請換一張清晰圖紙重試。');const id='space-'+index;ids.add(id);const openings=(Array.isArray(r.openings)?r.openings:[]).slice(0,12).filter(o=>['top','right','bottom','left'].includes(o.edge)&&['door','window'].includes(o.kind)&&finiteHome(o.offset)&&finiteHome(o.width)&&o.offset>=0&&o.width>=.03&&o.offset+o.width<=1.001).map(o=>({kind:o.kind,edge:o.edge,offset:roundHome(o.offset),width:roundHome(o.width)}));return {id,name:String(r.name||'空間 '+(index+1)).slice(0,40),kind:HOME_KINDS[r.kind]?r.kind:'other',rect:{x:Math.max(0,b.x),y:Math.max(0,b.y),w:Math.min(b.w,1000-b.x),h:Math.min(b.h,1000-b.y)},confidence:['high','medium','low'].includes(r.confidence)?r.confidence:'low',openings,polygon:(Array.isArray(r.polygon)?r.polygon:[]).slice(0,80).filter(p=>Array.isArray(p)&&p.length===2&&finiteHome(p[0])&&finiteHome(p[1])).map(p=>[Math.max(0,Math.min(1000,p[0])),Math.max(0,Math.min(1000,p[1]))]),adjacent:(Array.isArray(r.adjacent)?r.adjacent:[]).slice(0,10).filter(x=>x&&typeof x.to==='string'&&['top','right','bottom','left'].includes(x.edge)).map(x=>({to:String(x.to).slice(0,40),edge:x.edge,wall:x.wall!==false})),notes:String(r.notes||'').slice(0,160),area_sqm:finiteHome(r.area_sqm)&&r.area_sqm>=.5&&r.area_sqm<=200?roundHome(r.area_sqm):null,furniture:(Array.isArray(r.furniture)?r.furniture:[]).slice(0,30).filter(f=>f&&['sofa','bed','table','chair','cabinet','wardrobe','stove','sink','fridge','toilet','shower','tv','desk','other'].includes(f.kind)&&f.bbox&&['x','y','w','h'].every(k=>finiteHome(f.bbox[k]))).map(f=>({name:String(f.name||'').slice(0,30),kind:f.kind,bbox:{x:f.bbox.x,y:f.bbox.y,w:f.bbox.w,h:f.bbox.h},confidence:['high','medium','low'].includes(f.confidence)?f.confidence:'low'}))};});const left=Math.min(...rooms.map(r=>r.rect.x)),top=Math.min(...rooms.map(r=>r.rect.y)),right=Math.max(...rooms.map(r=>r.rect.x+r.rect.w)),bottom=Math.max(...rooms.map(r=>r.rect.y+r.rect.h));const span=Math.max(right-left,bottom-top)||1,unit=1000/span,frameW=(right-left)*unit,frameH=(bottom-top)*unit;for(const r of rooms){r.rect={x:Math.max(0,(r.rect.x-left)*unit+(1000-frameW)/2),y:Math.max(0,(r.rect.y-top)*unit+(1000-frameH)/2),w:r.rect.w*unit,h:r.rect.h*unit};}const dimensioned=raw.scale?.basis==='dimensioned',dim=key=>dimensioned&&finiteHome(raw.scale?.[key])&&raw.scale[key]>=2&&raw.scale[key]<=40?raw.scale[key]:null,read=readPlanDimensions(raw.dimensions),dg=Object.values(read.dimensions).some(Array.isArray)?read.dimensions:null,
- scale={width:read.width??(read.conflicts.includes('width')?null:dim('width')),depth:read.depth??(read.conflicts.includes('depth')?null:dim('depth')),basis:'unknown'};
+ if(rawMax>1500){const k=1000/rawMax;raw={...raw,rooms:raw.rooms.map(r=>r&&r.rect?{...r,rect:{x:r.rect.x*k,y:r.rect.y*k,w:r.rect.w*k,h:r.rect.h*k},polygon:Array.isArray(r.polygon)?r.polygon.map(p=>[p[0]*k,p[1]*k]):r.polygon}:r)};}const ids=new Set();const rooms=raw.rooms.map((r,index)=>{const b=r.rect;if(!b||!['x','y','w','h'].every(k=>finiteHome(b[k]))||b.x<-.5||b.y<-.5||b.w<15||b.h<15||b.x+b.w>1002||b.y+b.h>1002)throw new Error('AI 房間位置格式不完整，請換一張清晰圖紙重試。');const id='space-'+index;ids.add(id);const openings=(Array.isArray(r.openings)?r.openings:[]).slice(0,12).filter(o=>['top','right','bottom','left'].includes(o.edge)&&['door','window'].includes(o.kind)&&finiteHome(o.offset)&&finiteHome(o.width)&&o.offset>=0&&o.width>=.03&&o.offset+o.width<=1.001).map(o=>({kind:o.kind,edge:o.edge,offset:roundHome(o.offset),width:roundHome(o.width)}));return {id,name:String(r.name||'空間 '+(index+1)).slice(0,40),kind:HOME_KINDS[r.kind]?r.kind:'other',scope:classifyRoomScope(r.name,HOME_KINDS[r.kind]?r.kind:'other',r.scope),rect:{x:Math.max(0,b.x),y:Math.max(0,b.y),w:Math.min(b.w,1000-b.x),h:Math.min(b.h,1000-b.y)},confidence:['high','medium','low'].includes(r.confidence)?r.confidence:'low',openings,polygon:(Array.isArray(r.polygon)?r.polygon:[]).slice(0,80).filter(p=>Array.isArray(p)&&p.length===2&&finiteHome(p[0])&&finiteHome(p[1])).map(p=>[Math.max(0,Math.min(1000,p[0])),Math.max(0,Math.min(1000,p[1]))]),adjacent:(Array.isArray(r.adjacent)?r.adjacent:[]).slice(0,10).filter(x=>x&&typeof x.to==='string'&&['top','right','bottom','left'].includes(x.edge)).map(x=>({to:String(x.to).slice(0,40),edge:x.edge,wall:x.wall!==false})),notes:String(r.notes||'').slice(0,160),area_sqm:finiteHome(r.area_sqm)&&r.area_sqm>=.5&&r.area_sqm<=200?roundHome(r.area_sqm):null,furniture:(Array.isArray(r.furniture)?r.furniture:[]).slice(0,30).filter(f=>f&&['sofa','bed','table','chair','cabinet','wardrobe','stove','sink','fridge','toilet','shower','tv','desk','other'].includes(f.kind)&&f.bbox&&['x','y','w','h'].every(k=>finiteHome(f.bbox[k]))).map(f=>({name:String(f.name||'').slice(0,30),kind:f.kind,bbox:{x:f.bbox.x,y:f.bbox.y,w:f.bbox.w,h:f.bbox.h},confidence:['high','medium','low'].includes(f.confidence)?f.confidence:'low'}))};});const left=Math.min(...rooms.map(r=>r.rect.x)),top=Math.min(...rooms.map(r=>r.rect.y)),right=Math.max(...rooms.map(r=>r.rect.x+r.rect.w)),bottom=Math.max(...rooms.map(r=>r.rect.y+r.rect.h));const span=Math.max(right-left,bottom-top)||1,unit=1000/span,frameW=(right-left)*unit,frameH=(bottom-top)*unit;for(const r of rooms){r.rect={x:Math.max(0,(r.rect.x-left)*unit+(1000-frameW)/2),y:Math.max(0,(r.rect.y-top)*unit+(1000-frameH)/2),w:r.rect.w*unit,h:r.rect.h*unit};}const read=readPlanDimensions(raw.dimensions),dg=Object.values(read.dimensions).some(Array.isArray)?read.dimensions:null,
+ scale={width:read.width,depth:read.depth,basis:'unknown'};
+ const scaleWarnings=[];
+ // 模型自報 dimensioned 但無對邊尺寸鏈佐證：一律降 unknown（局部鏈求和
+ // 冒充總尺寸比 unknown 更危險，使用者可能直接採用）。
+ if(raw.scale?.basis==='dimensioned'&&(finiteHome(raw.scale?.width)||finiteHome(raw.scale?.depth))&&!scale.width&&!scale.depth)
+  scaleWarnings.push('圖上尺寸未有完整外框尺寸鏈佐證（對邊兩條鏈齊全且吻合），已降為未知尺度；局部尺寸鏈讀值保留在下方供核對，請填入全屋實際長寬。');
+ // 長寬比與房間外框比例明顯不符：至少一軸是局部鏈，兩軸一併降級。
+ if(scale.width&&scale.depth){
+  const frameRatio=(right-left)/Math.max(1,bottom-top),scaleRatio=scale.width/scale.depth;
+  if(Math.abs(scaleRatio-frameRatio)/frameRatio>.22){scaleWarnings.push('尺寸讀值長寬比與房間外框比例不符（'+scale.width.toFixed(2)+'×'+scale.depth.toFixed(2)+'m），疑似局部尺寸鏈，已降為未知尺度，請填入全屋實際長寬。');scale.width=null;scale.depth=null;}
+ }
+ // 單軸時推算另一軸：細到不像住宅（局部鏈冒充）就降級。
+ if(scale.width&&!scale.depth&&scale.width*(bottom-top)/Math.max(1,right-left)<2.4){scaleWarnings.push('寬度讀值 '+scale.width.toFixed(2)+'m 推算深度不足 2.4m，疑似局部尺寸鏈，已降為未知尺度。');scale.width=null;}
+ if(scale.depth&&!scale.width&&scale.depth*(right-left)/Math.max(1,bottom-top)<2.4){scaleWarnings.push('深度讀值 '+scale.depth.toFixed(2)+'m 推算寬度不足 2.4m，疑似局部尺寸鏈，已降為未知尺度。');scale.depth=null;}
  if(scale.width||scale.depth)scale.basis='dimensioned';const relationWarnings=(()=>{
   const out=[];
   if(rooms.length<2)return out;
@@ -52,9 +68,9 @@ export function validatePlanAnalysis(raw){if(!raw||!Array.isArray(raw.rooms)||ra
 const shrunkRects=shrinkOverlappingRects(rooms);
  for(const room of rooms)alignPolygonToRect(room);
 const mergeWarnings=[...mergeSameNameRooms(rooms),...mergeOpenPlanRooms(rooms),...(shrunkRects.length?['以下房間的矩形與鄰房重疊（包入鄰房），已自動收縮侵入邊，請對照原圖核對：'+shrunkRects.join('、')+'。']:[])];
- return {format:'domira.floorplan-analysis.v1',rooms,scale,dimensions:dg,dimensionConflicts:read.conflicts,frame:{w:right-left,h:bottom-top},summary:String(raw.summary||'請逐間核對 AI 辨識結果。').slice(0,500),warnings:[...(Array.isArray(raw.warnings)?raw.warnings:[]),...mergeWarnings,...relationWarnings].slice(0,10).map(s=>String(s).slice(0,200)),model:'deepseek-flash',engine:'remote-vision'};}
+ return {format:'domira.floorplan-analysis.v1',rooms,scale,dimensions:dg,dimensionConflicts:read.conflicts,frame:{w:right-left,h:bottom-top},summary:String(raw.summary||'請逐間核對 AI 辨識結果。').slice(0,500),printedAreasVisible:raw.printedAreasVisible===true?true:raw.printedAreasVisible===false?false:rooms.some(r=>r.area_sqm>0),warnings:[...(Array.isArray(raw.warnings)?raw.warnings:[]),...scaleWarnings,...(rooms.some(r=>r.scope==='other')?['鄰戶／公共／設備空間（'+rooms.filter(r=>r.scope==='other').map(r=>r.name).join('、')+'）已歸為非主體單位，復核頁預設不勾選，可按需要勾回。']:[]),...mergeWarnings,...relationWarnings].slice(0,12).map(s=>String(s).slice(0,200)),model:'deepseek-flash',engine:'remote-vision'};}
 function resolveOverlaps(home){const rooms=home.rooms,hw=home.width/2,hd=home.depth/2,start=new Map(rooms.map(r=>[r.id,{x:r.x,z:r.z}]));for(let iter=0;iter<200;iter++){let worst=0;for(let i=0;i<rooms.length;i++)for(let j=i+1;j<rooms.length;j++){const a=rooms[i],b=rooms[j],ox=(a.width+b.width)/2-Math.abs(a.x-b.x),oz=(a.depth+b.depth)/2-Math.abs(a.z-b.z);if(ox<=.001||oz<=.001)continue;const s0=start.get(a.id),s1=start.get(b.id);if(s0&&(Math.abs(a.x-s0.x)>1||Math.abs(a.z-s0.z)>1))continue;if(s1&&(Math.abs(b.x-s1.x)>1||Math.abs(b.z-s1.z)>1))continue;if(Math.min(ox,oz)>.5)continue;worst=Math.max(worst,Math.min(ox,oz));const push=.6;if(ox<=oz){const s=(ox/2+.005)*push*(a.x>=b.x?1:-1);a.x+=s;b.x-=s;}else{const s=(oz/2+.005)*push*(a.z>=b.z?1:-1);a.z+=s;b.z-=s;}}for(const r of rooms){r.x=Math.min(hw-r.width/2,Math.max(-hw+r.width/2,r.x));r.z=Math.min(hd-r.depth/2,Math.max(-hd+r.depth/2,r.z));}if(worst<.01)break;}for(const r of rooms){r.x=roundHome(r.x);r.z=roundHome(r.z);}return home;}
-export function homeFromAnalysis(analysis,width,depth,height=2.7,strict=true,options={}){const a=validatePlanAnalysis(analysis);const fu=1000/Math.max(a.frame?.w||1000,a.frame?.h||1000),FW=(a.frame?.w||1000)*fu,FH=(a.frame?.h||1000)*fu,OX=(1000-FW)/2,OY=(1000-FH)/2;const rooms=a.rooms.map(r=>({id:r.id,name:r.name,kind:r.kind,purpose:['bedroom','dining','work'].includes(r.kind)?r.kind:'living',x:roundHome(((r.rect.x+r.rect.w/2-OX)/FW-.5)*width),z:roundHome(((r.rect.y+r.rect.h/2-OY)/FH-.5)*depth),width:roundHome(r.rect.w/FW*width),depth:roundHome(r.rect.h/FH*depth),height:Number(height),confidence:r.confidence,notes:r.notes,openings:r.openings,adjacent:r.adjacent||[],area_sqm:r.area_sqm,polygon:(Array.isArray(r.polygon)&&r.polygon.length>=3?r.polygon.map(pt=>[roundHome((pt[0]-(r.rect.x+r.rect.w/2))/FW*width),roundHome((pt[1]-(r.rect.y+r.rect.h/2))/FH*depth)]):[]),items:[]}));const home={format:'domira.home.v1',width:Number(width),depth:Number(depth),height:Number(height),source:'ai-floorplan',model:analysis.model||'deepseek-flash',scaleConfirmed:true,summary:a.summary,warnings:[...(a.warnings||[])],rooms};const stages=options.stages||['overlap','area','separate'];
+export function homeFromAnalysis(analysis,width,depth,height=2.7,strict=true,options={}){const a=validatePlanAnalysis(analysis);const fu=1000/Math.max(a.frame?.w||1000,a.frame?.h||1000),FW=(a.frame?.w||1000)*fu,FH=(a.frame?.h||1000)*fu,OX=(1000-FW)/2,OY=(1000-FH)/2;const rooms=a.rooms.map(r=>({id:r.id,name:r.name,kind:r.kind,purpose:['bedroom','dining','work'].includes(r.kind)?r.kind:'living',x:roundHome(((r.rect.x+r.rect.w/2-OX)/FW-.5)*width),z:roundHome(((r.rect.y+r.rect.h/2-OY)/FH-.5)*depth),width:roundHome(r.rect.w/FW*width),depth:roundHome(r.rect.h/FH*depth),height:Number(height),confidence:r.confidence,notes:r.notes,openings:r.openings,adjacent:r.adjacent||[],area_sqm:r.area_sqm,scope:r.scope||'unit',excluded:r.scope==='other',polygon:(Array.isArray(r.polygon)&&r.polygon.length>=3?r.polygon.map(pt=>[roundHome((pt[0]-(r.rect.x+r.rect.w/2))/FW*width),roundHome((pt[1]-(r.rect.y+r.rect.h/2))/FH*depth)]):[]),items:[]}));const home={format:'domira.home.v1',width:Number(width),depth:Number(depth),height:Number(height),source:'ai-floorplan',model:analysis.model||'deepseek-flash',scaleConfirmed:true,summary:a.summary,warnings:[...(a.warnings||[])],rooms};const stages=options.stages||['overlap','area','separate'];
  const onStage=st=>stages.includes(st);
  const autofilled=autofillDoors(rooms);
  let corrected=0;if(options.correctArea!==false){if(onStage('overlap'))resolveOverlaps(home);if(onStage('dimsnap'))snapToDimensionLines(home,a.dimensions);if(onStage('sharedsnap'))snapSharedWalls(home);if(onStage('overlap'))resolveOverlaps(home);const byId=onStage('area')?new Map(a.rooms.map(r=>[r.id,r])):new Map(),areaSkipped=[];for(const room of rooms){const target=byId.get(room.id)?.area_sqm;if(!target||target<=0)continue;const rectArea=room.width*room.depth,err=Math.abs(rectArea-target)/target;if(err<=.08)continue;if(err>.25&&!['bathroom','kitchen','hall'].includes(room.kind)){areaSkipped.push(room.name);continue;}const ratio=Math.min(1.35,Math.max(.55,Math.sqrt(target/rectArea)));room.width=roundHome(room.width*ratio);room.depth=roundHome(room.depth*ratio);corrected++;}if(autofilled.length)home.warnings.push('以下房間原本沒有門，已依相鄰關係自動補上一道（位置在該牆 40% 處，可用門編輯器調整）：'+autofilled.join('、')+'。');
@@ -239,14 +255,26 @@ function mergeSameNameRooms(rooms){
  const near=(a,b)=>Math.hypot(Math.max(a.rect.x-(b.rect.x+b.rect.w),b.rect.x-(a.rect.x+a.rect.w),0),Math.max(a.rect.y-(b.rect.y+b.rect.h),b.rect.y-(a.rect.y+a.rect.h),0))<=tol;
  const overlap=(a,b)=>Math.max(0,Math.min(a.x+a.w,b.x+b.w)-Math.max(a.x,b.x))*Math.max(0,Math.min(a.y+a.h,b.y+b.h)-Math.max(a.y,b.y));
  const groups=new Map();
- for(const r of rooms){const k=r.name;if(!groups.has(k))groups.set(k,[]);groups.get(k).push(r);}
+ for(const r of rooms){const k=(r.scope||'unit')+'|'+r.name;if(!groups.has(k))groups.set(k,[]);groups.get(k).push(r);}
  const out=[];
- for(const [name,group] of groups){
+ for(const [key,group] of groups){const name=group[0].name;
   if(group.length<2){out.push(...group);continue;}
   const clusters=[];
   for(const r of group){const hit=clusters.find(c=>c.some(o=>near(r,o)));if(hit)hit.push(r);else clusters.push([r]);}
   for(const c of clusters){
    if(c.length<2){out.push(...c);continue;}
+   // 有牆分隔的同名房是真實的兩間（實測兩個「次臥」各有門窗、相鄰牆為實牆，
+   // 被誤併成一間）：只有無牆相連、或小碎片（面積不足大塊 25% 且無自己的門）
+   // 才當切塊合併；其餘保留兩間並編號區分。
+   const wallBetween=c.some(a=>c.some(b=>a!==b&&(a.adjacent||[]).some(l=>l.to===b.name&&l.wall!==false)));
+   const areas=c.map(r=>r.rect.w*r.rect.h),big=Math.max(...areas);
+   const fragment=c.some((r,i)=>areas[i]<big*.25&&!(r.openings||[]).some(o=>o.kind==='door'));
+   const eachHasDoor=c.every(r=>(r.openings||[]).some(o=>o.kind==='door'));
+   if(wallBetween&&eachHasDoor&&!fragment){
+    c.forEach((r,i)=>out.push(i?{...r,name:name+'（'+(i+1)+'）'}:r));
+    warnings.push('圖上有 '+c.length+' 間同名的「'+name+'」，有牆分隔且各有門，已保留為 '+c.length+' 間並編號，請核對。');
+    continue;
+   }
    const box={x:Math.min(...c.map(r=>r.rect.x)),y:Math.min(...c.map(r=>r.rect.y))};
    box.w=Math.max(...c.map(r=>r.rect.x+r.rect.w))-box.x;box.h=Math.max(...c.map(r=>r.rect.y+r.rect.h))-box.y;
    const clash=rooms.filter(r=>!c.includes(r)).some(r=>overlap(box,r.rect)>box.w*box.h*.05);
@@ -256,7 +284,7 @@ function mergeSameNameRooms(rooms){
    warnings.push(`「${name}」在圖上被切成 ${c.length} 塊，已用外框合併成一間，門窗需重新核對。`);
   }
  }
- if(out.length!==rooms.length){rooms.length=0;rooms.push(...out);}
+ rooms.length=0;rooms.push(...out);
  return warnings;
 }
 
@@ -336,14 +364,14 @@ export function snapToDimensionLines(home,dimensions,tol=.55){
 function mergeOpenPlanRooms(rooms){
  const warnings=[];
  if(!Array.isArray(rooms)||rooms.length<2)return warnings;
- const group=rooms.filter(r=>r.kind==='living');
+ const group=rooms.filter(r=>r.kind==='living'&&r.scope!=='other');
  if(group.length<2)return warnings;
  const xs=rooms.flatMap(r=>[r.rect.x,r.rect.x+r.rect.w]),ys=rooms.flatMap(r=>[r.rect.y,r.rect.y+r.rect.h]);
  const span=Math.max(Math.max(...xs)-Math.min(...xs),Math.max(...ys)-Math.min(...ys),1),tol=Math.max(12,span*.04);
  const near=(a,b)=>Math.hypot(Math.max(a.rect.x-(b.rect.x+b.rect.w),b.rect.x-(a.rect.x+a.rect.w),0),Math.max(a.rect.y-(b.rect.y+b.rect.h),b.rect.y-(a.rect.y+a.rect.h),0))<=tol;
  const clusters=[];
  for(const r of group){const hit=clusters.find(c=>c.some(o=>near(r,o)));if(hit)hit.push(r);else clusters.push([r]);}
- const out=rooms.filter(r=>r.kind!=='living');
+ const out=rooms.filter(r=>!(r.kind==='living'&&r.scope!=='other'));
  for(const c of clusters){
   if(c.length<2){out.push(c[0]);continue;}
   const box={x:Math.min(...c.map(r=>r.rect.x)),y:Math.min(...c.map(r=>r.rect.y))};
@@ -355,7 +383,7 @@ function mergeOpenPlanRooms(rooms){
   out.push({...c[0],name:'客廳/起居室',rect:box,area_sqm:area>0?Math.round(area*100)/100:null,confidence:'medium',openings:keepOuterOpenings(c,box),notes:`圖上 ${c.map(r=>r.name).join('、')} 之間沒有隔牆，已合併為同一開放空間；合併後門窗位置失效，請重新核對。`});
   warnings.push(`「${c.map(r=>r.name).join('、')}」之間沒有隔牆，已合併為同一開放空間（面積相加）。`);
  }
- if(out.length!==rooms.length){rooms.length=0;rooms.push(...out);}
+ rooms.length=0;rooms.push(...out);
  return warnings;
 }
 
