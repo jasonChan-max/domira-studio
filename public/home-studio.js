@@ -322,7 +322,7 @@ upload.wallPromise=detectImageWalls(upload,ticket).then(result=>{upload.wallResu
   const timer=setTimeout(()=>controller?.abort(),90000);
   try{
    // 第一段（位置）：副來源 deepseek 約 7 秒。先讓使用者看到房間框，不必等面積。
-   const position=await postFloorplan({image:image.data,knownWidth:width,notes,stage:'position'},controller.signal);
+   const position=await postFloorplan({image:image.data,imageSize:{width:image.width,height:image.height},knownWidth:width,notes,stage:'position'},controller.signal);
    clearTimeout(timer);
    if(!live||ticket!==sequence)return;
    const analysed=await snapWithWalls(position,image);
@@ -337,7 +337,7 @@ upload.wallPromise=detectImageWalls(upload,ticket).then(result=>{upload.wallResu
    const areaTimer=setTimeout(()=>areaController.abort(),35000);
    const ocr=await Promise.race([image.ocrPromise??{},new Promise(resolve=>setTimeout(()=>resolve({}),2000))]).catch(()=>({}));
    const ocrTotalArea=Number(ocr?.areas?.[0]?.value)>=15?Number(ocr.areas[0].value):null;
-   postFloorplan({image:image.data,knownWidth:width,notes,stage:'area',scale:analysed.scale,frame:analysed.frame,printedAreasVisible:analysed.printedAreasVisible,ocrTotalArea,rooms:analysed.rooms.map(r=>({name:r.name,kind:r.kind,scope:r.scope,area_sqm:r.area_sqm,rect:r.rect}))},areaController.signal)
+   postFloorplan({image:image.data,knownWidth:width,notes,stage:'area',scale:analysed.scale,frame:analysed.frame,printedAreasVisible:analysed.printedAreasVisible,ocrTotalArea,rooms:analysed.rooms.map(r=>({name:r.name,kind:r.kind,scope:r.scope,area_sqm:r.area_sqm,rect:r.rect,polygon:r.polygon}))},areaController.signal)
     .then(result=>{clearTimeout(areaTimer);if(!live||ticket!==sequence)return;applyAreas(result);hs('#floorplan-status').textContent=result.degraded?'② 面積讀取逾時，已填入估算值，請按原圖核對。':'② 面積已補上（'+result.matched+'/'+result.total+' 間）。';enable();})
     .catch(()=>{clearTimeout(areaTimer);if(!live||ticket!==sequence)return;hs('#floorplan-status').textContent='② 面積未讀到（位置與房間框不受影響）；可稍後重新分析補上。';enable();});
   }catch(error){

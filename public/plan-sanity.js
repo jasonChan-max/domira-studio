@@ -146,6 +146,89 @@ export function auditDraftRooms(rooms){
 
 // 面積段逾時降級：用位置段矩形比例 × 全屋尺度估算，封頂先驗上限，明確標估算。
 // rooms 為位置段房間（rect 歸一化 0..1000 + frame），scale 為 {width,depth} 米（可缺）。
+// 共邊吸附（第三輪幾何精度）：相鄰房間本應共用同一道牆，模型給的邊常差
+// 10–40（歸一化 0..1000）。把互相面對、區間重疊的近邊吸到同一座標
+// （加權中位，單邊移動上限 30 防誤吸），polygon 頂點同步移動；
+// 外框邊吸到主體房間的極值簇。回傳診斷 {snappedEdges,maxShift}。
+export function snapSharedEdges(rooms,{tol=36,maxShift=30}={}){
+ const unit=rooms.filter(r=>r.scope!=='other'&&r.rect);
+ let snapped=0,maxMoved=0;
+ const moveEdge=(room,axis,side,target)=>{
+  const r=room.rect;let delta=0;
+  if(axis==='x'){const cur=side==='min'?r.x:r.x+r.w;delta=target-cur;
+   if(Math.abs(delta)>maxShift||Math.abs(delta)<.5)return;
+   if(side==='min'){if(r.w-delta<15)return;r.x+=delta;r.w-=delta;}else{if(r.w+delta<15)return;r.w+=delta;}
+   for(const pt of room.polygon||[])if(Math.abs(pt[0]-cur)<=tol)pt[0]=Math.round(target*10)/10;
+  }else{const cur=side==='min'?r.y:r.y+r.h;delta=target-cur;
+   if(Math.abs(delta)>maxShift||Math.abs(delta)<.5)return;
+   if(side==='min'){if(r.h-delta<15)return;r.y+=delta;r.h-=delta;}else{if(r.h+delta<15)return;r.h+=delta;}
+   for(const pt of room.polygon||[])if(Math.abs(pt[1]-cur)<=tol)pt[1]=Math.round(target*10)/10;
+  }
+  snapped++;maxMoved=Math.max(maxMoved,Math.abs(delta));
+ };
+ for(let iter=0;iter<3;iter++){
+  for(let i=0;i<unit.length;i++)for(let j=0;j<unit.length;j++){
+   if(i===j)continue;const a=unit[i],b=unit[j];
+   const oy=Math.min(a.rect.y+a.rect.h,b.rect.y+b.rect.h)-Math.max(a.rect.y,b.rect.y);
+   if(oy>Math.min(a.rect.h,b.rect.h)*.3){
+    const gap=b.rect.x-(a.rect.x+a.rect.w);
+    if(Math.abs(gap)<=tol&&Math.abs(gap)>.5){const t=(a.rect.x+a.rect.w+b.rect.x)/2;moveEdge(a,'x','max',t);moveEdge(b,'x','min',t);}
+   }
+   const ox=Math.min(a.rect.x+a.rect.w,b.rect.x+b.rect.w)-Math.max(a.rect.x,b.rect.x);
+   if(ox>Math.min(a.rect.w,b.rect.w)*.3){
+    const gap=b.rect.y-(a.rect.y+a.rect.h);
+    if(Math.abs(gap)<=tol&&Math.abs(gap)>.5){const t=(a.rect.y+a.rect.h+b.rect.y)/2;moveEdge(a,'y','max',t);moveEdge(b,'y','min',t);}
+   }
+  }
+ }
+ // polygon 線段吸附：L 形凹口的共邊不在 rect 上（如客飯廳凹口貼浴室左牆），
+ // 把近距離的 polygon 豎/橫線段吸到鄰房 rect 邊或 polygon 線段的同一座標。
+ const segsOf=room=>{
+  const pts=room.polygon||[],out=[];
+  for(let i=0;i<pts.length;i++){
+   const a=pts[i],b=pts[(i+1)%pts.length];
+   if(Math.abs(a[0]-b[0])<1&&Math.abs(a[1]-b[1])>20)out.push({axis:'x',pos:a[0],lo:Math.min(a[1],b[1]),hi:Math.max(a[1],b[1]),pts:[a,b]});
+   else if(Math.abs(a[1]-b[1])<1&&Math.abs(a[0]-b[0])>20)out.push({axis:'y',pos:a[1],lo:Math.min(a[0],b[0]),hi:Math.max(a[0],b[0]),pts:[a,b]});
+  }
+  return out;
+ };
+ for(const a of unit)for(const seg of segsOf(a)){
+  for(const b of unit){
+   if(b===a)continue;
+   const targets=seg.axis==='x'
+    ?[{pos:b.rect.x,lo:b.rect.y,hi:b.rect.y+b.rect.h,room:b,side:'min'},{pos:b.rect.x+b.rect.w,lo:b.rect.y,hi:b.rect.y+b.rect.h,room:b,side:'max'}]
+    :[{pos:b.rect.y,lo:b.rect.x,hi:b.rect.x+b.rect.w,room:b,side:'min'},{pos:b.rect.y+b.rect.h,lo:b.rect.x,hi:b.rect.x+b.rect.w,room:b,side:'max'}];
+   for(const t of targets){
+    const d=t.pos-seg.pos,overlap=Math.min(seg.hi,t.hi)-Math.max(seg.lo,t.lo);
+    if(Math.abs(d)<=tol&&Math.abs(d)>.5&&overlap>(seg.hi-seg.lo)*.3){
+     const target=(seg.pos+t.pos)/2;
+     if(Math.abs(target-seg.pos)<=maxShift){
+      for(const pt of seg.pts)pt[seg.axis==='x'?0:1]=Math.round(target*10)/10;
+      moveEdge(t.room,seg.axis,t.side,target);
+      seg.pos=target;
+     }
+    }
+   }
+  }
+ }
+ // 外框對齊：主體房間的極值邊若彼此接近，吸到簇中位。
+ if(unit.length>1){
+  const edges={xMin:unit.map(r=>[r,r.rect.x]),xMax:unit.map(r=>[r,r.rect.x+r.rect.w]),yMin:unit.map(r=>[r,r.rect.y]),yMax:unit.map(r=>[r,r.rect.y+r.rect.h])};
+  const snapOuter=(list,axis,side,extreme)=>{
+   const near=list.filter(([,v])=>Math.abs(v-extreme)<=tol);
+   if(near.length<2)return;
+   const vals=near.map(([,v])=>v).sort((m,n)=>m-n),target=vals[Math.floor(vals.length/2)];
+   for(const [room] of near)moveEdge(room,axis,side,target);
+  };
+  snapOuter(edges.xMin,'x','min',Math.min(...edges.xMin.map(e=>e[1])));
+  snapOuter(edges.xMax,'x','max',Math.max(...edges.xMax.map(e=>e[1])));
+  snapOuter(edges.yMin,'y','min',Math.min(...edges.yMin.map(e=>e[1])));
+  snapOuter(edges.yMax,'y','max',Math.max(...edges.yMax.map(e=>e[1])));
+ }
+ for(const r of unit){r.rect.x=Math.round(r.rect.x*10)/10;r.rect.y=Math.round(r.rect.y*10)/10;r.rect.w=Math.round(r.rect.w*10)/10;r.rect.h=Math.round(r.rect.h*10)/10;}
+ return {snappedEdges:snapped,maxShift:Math.round(maxMoved*10)/10};
+}
+
 export function estimateRoomAreas(rooms,scale,frame,totalArea=null){
  // rect 已歸一化（長邊=1000），frame 是歸一化前的外框；先換回歸一化外框尺寸。
  const span=Math.max(frame?.w||1000,frame?.h||1000)||1000;
@@ -153,14 +236,14 @@ export function estimateRoomAreas(rooms,scale,frame,totalArea=null){
  const totalW=Number.isFinite(scale?.width)&&scale.width>0?scale.width:null;
  const totalD=Number.isFinite(scale?.depth)&&scale.depth>0?scale.depth:null;
  const unitRooms=rooms.filter(r=>r.scope!=='other');
- const rectShare=room=>room.rect?(room.rect.w*room.rect.h)/(fw*fh):0;
+ const rectShare=room=>{if(!room.rect)return 0;const pa=polygonAreaAbs(room.polygon);return (pa>0&&pa<room.rect.w*room.rect.h?pa:room.rect.w*room.rect.h)/(fw*fh);};
  const shareSum=unitRooms.reduce((sum,r)=>sum+rectShare(r),0);
  return rooms.map((room,i)=>{
   const prior=AREA_PRIORS[room.kind]||AREA_PRIORS.other;
   let area=null;
   if(totalW&&totalD&&room.rect){
    // rect 已歸一化到 frame 比例：寬佔 frame.w 的比例 × 全屋寬，深度同理。
-   area=(room.rect.w/fw*totalW)*(room.rect.h/fh*totalD);
+   area=rectShare(room)*totalW*totalD;
   }else if(totalArea>0&&shareSum>0&&room.scope!=='other'){
    // 有印刷淨面積（OCR／面積段讀值）時按矩形比例分配，比先驗典型值可信；
    // 封頂放寬到先驗上限 1.3 倍，避免大客廳被壓扁。
