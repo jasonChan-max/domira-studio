@@ -37,6 +37,12 @@ test('local dimension chains do not become scale; aspect mismatch downgrades',()
  assert.ok(partial.warnings.some(w=>/佐證|局部/.test(w)));
 });
 
+test('single printed total per axis is complete outer corroboration',()=>{
+ const plan=validatePlanAnalysis({rooms:[room('客廳','living',0,0,750,845)],
+  dimensions:{unit:'mm',top:null,bottom:[12931],left:[13313],right:null}});
+ assert.deepEqual(plan.scale,{width:12.931,depth:13.313,basis:'dimensioned'});
+});
+
 test('wall-separated same-name bedrooms stay two rooms; fragments still merge',()=>{
  const plan=validatePlanAnalysis({summary:'',warnings:[],rooms:[
   room('次臥','bedroom',0,0,300,400,{openings:[{kind:'door',edge:'bottom',offset:.4,width:.2}],adjacent:[{to:'次臥',edge:'right',wall:true}]}),

@@ -25,10 +25,13 @@ export function readPlanDimensions(raw) {
    conflicts.push(name);
    return null;
   }
-  // 佐證規則（2026-12-30 批量實測）：單側尺寸鏈常是局部鏈（房間段求和冒充
-  // 總尺寸，實測寬 3.10m／深 10.55m 等），只有對邊兩條鏈齊全且吻合，
-  // 才認定是完整外框尺寸；單側鏈只保留讀值供人工核對，不進 scale。
-  return first&&second?Math.round((first+second)/2*1000)/1000:null;
+  // 佐證規則（2026-12-30 批量實測）：單側多段尺寸鏈常是局部鏈（房間段求和
+  // 冒充總尺寸，實測寬 3.10m／深 10.55m 等），只有對邊兩條鏈齊全且吻合，
+  // 或單側是單元素印刷總尺寸（如 [12931]，本身即完整外框標註），
+  // 才認定是完整外框尺寸；其餘單側鏈只保留讀值供人工核對，不進 scale。
+  if(first&&second)return Math.round((first+second)/2*1000)/1000;
+  const single=(side,value)=>value&&dimensions[side]?.length===1?value:null;
+  return single(a,first)??single(b,second);
  };
  const width=axis('width','top','bottom'),depth=axis('depth','left','right');
  return {dimensions:{unit:'mm',...dimensions},width,depth,conflicts};

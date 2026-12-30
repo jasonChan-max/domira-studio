@@ -18,7 +18,7 @@ test('conflicting opposite dimension lines block the reported total for that axi
  const result=readPlanDimensions(dimensions);
  assert.deepEqual(result.conflicts,['width']);
  assert.equal(result.width,null);
- assert.equal(result.depth,null,'單側 right 鏈無對邊佐證，不進 scale');
+ assert.equal(result.depth,5.2,'單元素印刷總尺寸即完整外框佐證');
  const plan=validatePlanAnalysis({rooms:[{rect:{x:20,y:20,w:900,h:700}}],dimensions,scale:{basis:'dimensioned',width:5.9}});
  assert.equal(plan.scale.width,null);
 });
